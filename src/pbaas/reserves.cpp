@@ -2887,7 +2887,7 @@ std::vector<CAmount> CCurrencyState::ClearConversions(const std::vector<CAmount>
                 if ((*pCrossConversions)[j][k])
                 {
                     CAmount units = ReserveToNativeRaw((*pCrossConversions)[j][k], rates[j]);
-                    if (units < 0)
+                    if (units < 0 || units > INT64_MAX - viaUnits[k])
                     {
                         state.Error(std::string(__func__) + " via conversion overflow");
                         return initialRates;
@@ -2897,6 +2897,9 @@ std::vector<CAmount> CCurrencyState::ClearConversions(const std::vector<CAmount>
             }
         }
     }
+
+    CAmount totalUnitsBought = 0, totalUnitsSold = 0;
+
     for (int i = 0; i < numCurrencies; i++)
     {
         // every operand is a non-negative CAmount, so each test is arranged to stay in range: the sells including via units,
@@ -2911,14 +2914,26 @@ std::vector<CAmount> CCurrencyState::ClearConversions(const std::vector<CAmount>
         CAmount reserveOut = NativeToReserveRaw(unitsSold, rates[i]);
         if (unitsBought < 0 || reserveOut < 0 ||
             reserveOut - inputReserves[i] >= newState.reserves[i] ||
-            inputReserves[i] - reserveOut > INT64_MAX - newState.reserves[i])
+            inputReserves[i] - reserveOut > INT64_MAX - newState.reserves[i] ||
+            unitsBought > INT64_MAX - totalUnitsBought ||
+            unitsSold > INT64_MAX - totalUnitsSold)
         {
             state.Error(std::string(__func__) + " conversion overflow or emptied reserve");
             return initialRates;
         }
         newState.reserves[i] += inputReserves[i] - reserveOut;
-        newState.supply = newState.AddToSupply(unitsBought - unitsSold);
+        totalUnitsBought += unitsBought;
+        totalUnitsSold += unitsSold;
     }
+    // the end supply from the totals: more units sold than exist, or a supply past INT64_MAX, is refused
+    if (newState.supply < 0 ||
+        (totalUnitsBought >= totalUnitsSold ? totalUnitsBought - totalUnitsSold > INT64_MAX - newState.supply
+                                            : totalUnitsSold - totalUnitsBought > newState.supply))
+    {
+        state.Error(std::string(__func__) + " conversion overflow");
+        return initialRates;
+    }
+    newState.supply += totalUnitsBought - totalUnitsSold;
 
     if (pViaPrices)
     {

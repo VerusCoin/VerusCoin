@@ -95,7 +95,7 @@ ConditionTypes_t asnSubtypes(uint32_t mask) {
     int maxId = 0;
 
     for (int i=0; i<32; i++) {
-        if (mask & (1<<i)) {
+        if (mask & (1u<<i)) {
             maxId = i;
             buf[i >> 3] |= 1 << (7 - i % 8);
         }

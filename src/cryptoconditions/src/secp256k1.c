@@ -199,7 +199,7 @@ int cc_MakeSecp256k1Signature(const unsigned char *msg32, const unsigned char *p
     if (rc != 1) return 0;
 
     *signatureOut = calloc(1, SECP256K1_SIG_SIZE);
-    secp256k1_ecdsa_signature_serialize_compact(ec_ctx_verify, *signatureOut, &sig);
+    secp256k1_ecdsa_signature_serialize_compact(secp256k1_context_static, *signatureOut, &sig);
     return 1;
 }
 
@@ -258,13 +258,13 @@ static int secp256k1Sign(CC *cond, CCVisitor visitor) {
     if (pkHashMatch)
     {
         if (!cond->signature) cond->signature = calloc(1, SECP256K1_SIG_SIZE + SECP256K1_PK_SIZE);
-        secp256k1_ecdsa_signature_serialize_compact(ec_ctx_verify, cond->signature, &sig);
+        secp256k1_ecdsa_signature_serialize_compact(secp256k1_context_static, cond->signature, &sig);
         memcpy(cond->signature + SECP256K1_SIG_SIZE, signing->pk, SECP256K1_PK_SIZE);
     }
     else
     {
         if (!cond->signature) cond->signature = calloc(1, SECP256K1_SIG_SIZE);
-        secp256k1_ecdsa_signature_serialize_compact(ec_ctx_verify, cond->signature, &sig);
+        secp256k1_ecdsa_signature_serialize_compact(secp256k1_context_static, cond->signature, &sig);
     }
 
     signing->nSigned++;
@@ -371,7 +371,7 @@ int cc_signTreeSecp256k1Msg32(CC *cond, const unsigned char *privateKey, const u
     // serialize pubkey
     unsigned char *publicKey = calloc(1, SECP256K1_PK_SIZE);
     size_t ol = SECP256K1_PK_SIZE;
-    secp256k1_ec_pubkey_serialize(ec_ctx_verify, publicKey, &ol, &spk, SECP256K1_EC_COMPRESSED);
+    secp256k1_ec_pubkey_serialize(secp256k1_context_static, publicKey, &ol, &spk, SECP256K1_EC_COMPRESSED);
 
     // sign
     CCSecp256k1SigningData signing = {publicKey, privateKey, 0};

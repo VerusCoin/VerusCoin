@@ -9,7 +9,7 @@ libcryptoconditions_la_SOURCES = include/cryptoconditions.h
 libcryptoconditions_la_LIBADD = $(CRYPTOCONDITIONS_CORE)
 
 AM_CFLAGS = -I$(top_srcdir)/src/asn -I$(top_srcdir)/include -I$(top_srcdir)/src/include \
-			-I$(top_srcdir)/src/include/falcon -I$(top_srcdir)/../secp256k1/include \
+			-I$(top_srcdir)/src/include/falcon -I$(top_srcdir)/../secp256k1/include -DSECP256K1_STATIC \
 			-Wall -Wno-pointer-sign -Wno-discarded-qualifiers
 
 CRYPTOCONDITIONS_CORE=libcryptoconditions_core.la

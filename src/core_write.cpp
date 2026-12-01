@@ -1678,8 +1678,11 @@ template <typename Stream> UniValue CIdentity::VDXFDataToUniValue(Stream &ss, bo
             ss >> VARINT(version);
             ss >> COMPACTSIZE(objSize);
             ss >> stringVal;
-            objectUni = UniValue(UniValue::VOBJ);
-            objectUni.pushKV(EncodeDestination(CIdentityID(checkVal)), stringVal);
+            if (IsValidUTF8String(stringVal))
+            {
+                objectUni = UniValue(UniValue::VOBJ);
+                objectUni.pushKV(EncodeDestination(CIdentityID(checkVal)), stringVal);
+            }
         }
         else if (checkVal == CVDXF_Data::DataByteVectorKey())
         {

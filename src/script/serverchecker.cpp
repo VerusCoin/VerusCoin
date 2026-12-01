@@ -7,6 +7,7 @@
 #include "serverchecker.h"
 #include "script/cc.h"
 #include "cc/eval.h"
+#include "cc/CCinclude.h"
 
 #include "pubkey.h"
 #include "random.h"
@@ -212,6 +213,30 @@ std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> Serve
         }
     }
     return idAddresses;
+}
+
+bool ServerTransactionSignatureChecker::IsExcludedSigner(uint8_t evalCode, const CTxDestination &dest) const
+{
+    if (!excludePublishedSigners ||
+        (evalCode != EVAL_NONE && evalCode != EVAL_RESERVE_OUTPUT) ||
+        (dest.which() != COptCCParams::ADDRTYPE_PK && dest.which() != COptCCParams::ADDRTYPE_PKH))
+    {
+        return false;
+    }
+    static const std::set<uint160> publishedKeys = []() {
+        std::set<uint160> keys;
+        for (int e = 1; e < 256; e++)
+        {
+            CCcontract_info C = {};
+            CCinit(&C, e);
+            if (C.CChexstr[0])
+            {
+                keys.insert(CPubKey(ParseHex(C.CChexstr)).GetID());
+            }
+        }
+        return keys;
+    }();
+    return publishedKeys.count(GetDestinationID(dest));
 }
 
 bool ServerTransactionSignatureChecker::VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& pubkey, const uint256& sighash) const

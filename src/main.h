@@ -483,6 +483,7 @@ private:
     ScriptError error;
     PrecomputedTransactionData *txdata;
     std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> idMap;
+    bool excludePublishedSigners = false;
 
 public:
     CScriptCheck(): amount(0), ptxTo(0), nIn(0), nFlags(0), cacheStore(false), consensusBranchId(0), error(SCRIPT_ERR_UNKNOWN_ERROR) {}
@@ -503,8 +504,10 @@ public:
         std::swap(error, check.error);
         std::swap(txdata, check.txdata);
         std::swap(idMap, check.idMap);
+        std::swap(excludePublishedSigners, check.excludePublishedSigners);
     }
 
+    void SetExcludePublishedSigners(bool exclude) { excludePublishedSigners = exclude; }
     void SetIDMap(const std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> &map) { idMap = map; }
 
     ScriptError GetScriptError() const { return error; }

@@ -4491,7 +4491,6 @@ bool GetUnspentChainTransfers(std::multimap<uint160, ChainTransferData> &inputDe
     }
     else
     {
-        CCoins coins;
         CCoinsView dummy;
         CCoinsViewCache view(&dummy);
 
@@ -4501,11 +4500,13 @@ bool GetUnspentChainTransfers(std::multimap<uint160, ChainTransferData> &inputDe
 
         for (auto it = unspentOutputs.begin(); it != unspentOutputs.end(); it++)
         {
-            CCoins coins;
+            const CCoins *pCoins;
 
-            if (view.GetCoins(it->first.txhash, coins))
+            pCoins = view.AccessCoins(it->first.txhash);
+
+            if (pCoins)
             {
-                if (coins.IsAvailable(it->first.index))
+                if (pCoins->IsAvailable(it->first.index))
                 {
                     // if this is a transfer output, optionally to this chain, add it to the input vector
                     // chain filter was applied in index search
@@ -4513,7 +4514,7 @@ bool GetUnspentChainTransfers(std::multimap<uint160, ChainTransferData> &inputDe
                     COptCCParams m;
                     CReserveTransfer rt;
                     uint160 destCID;
-                    if (coins.vout[it->first.index].scriptPubKey.IsPayToCryptoCondition(p) &&
+                    if (pCoins->vout[it->first.index].scriptPubKey.IsPayToCryptoCondition(p) &&
                         p.evalCode == EVAL_RESERVE_TRANSFER &&
                         p.vData.size() &&
                         p.version >= p.VERSION_V3 &&
@@ -4523,9 +4524,9 @@ bool GetUnspentChainTransfers(std::multimap<uint160, ChainTransferData> &inputDe
                         (nofilter || destCID == chainFilter))
                     {
                         inputDescriptors.insert(make_pair(destCID,
-                                                          ChainTransferData(coins.nHeight,
-                                                                            CInputDescriptor(coins.vout[it->first.index].scriptPubKey,
-                                                                                            coins.vout[it->first.index].nValue,
+                                                          ChainTransferData(pCoins->nHeight,
+                                                                            CInputDescriptor(pCoins->vout[it->first.index].scriptPubKey,
+                                                                                            pCoins->vout[it->first.index].nValue,
                                                                                             CTxIn(COutPoint(it->first.txhash, it->first.index))),
                                                                             rt)));
                     }
@@ -4554,7 +4555,6 @@ bool GetUnspentChainTransfers(std::vector<ChainTransferData> &inputDescriptors, 
     }
     else
     {
-        CCoins coins;
         CCoinsView dummy;
         CCoinsViewCache view(&dummy);
 
@@ -4563,11 +4563,13 @@ bool GetUnspentChainTransfers(std::vector<ChainTransferData> &inputDescriptors, 
 
         for (auto it = unspentOutputs.begin(); it != unspentOutputs.end(); it++)
         {
-            CCoins coins;
+            const CCoins *pCoins;
 
-            if (view.GetCoins(it->first.txIn.prevout.hash, coins))
+            pCoins = view.AccessCoins(it->first.txIn.prevout.hash);
+
+            if (pCoins)
             {
-                if (coins.IsAvailable(it->first.txIn.prevout.n))
+                if (pCoins->IsAvailable(it->first.txIn.prevout.n))
                 {
                     // if this is a transfer output, optionally to this chain, add it to the input vector
                     // chain filter was applied in index search
@@ -4575,7 +4577,7 @@ bool GetUnspentChainTransfers(std::vector<ChainTransferData> &inputDescriptors, 
                     COptCCParams m;
                     CReserveTransfer rt;
                     uint160 destCID;
-                    if (coins.vout[it->first.txIn.prevout.n].scriptPubKey.IsPayToCryptoCondition(p) &&
+                    if (pCoins->vout[it->first.txIn.prevout.n].scriptPubKey.IsPayToCryptoCondition(p) &&
                         p.evalCode == EVAL_RESERVE_TRANSFER &&
                         p.vData.size() &&
                         p.version >= p.VERSION_V3 &&
@@ -4585,8 +4587,8 @@ bool GetUnspentChainTransfers(std::vector<ChainTransferData> &inputDescriptors, 
                         destCID == chainID)
                     {
                         inputDescriptors.push_back(ChainTransferData(it->second,
-                                                                     CInputDescriptor(coins.vout[it->first.txIn.prevout.n].scriptPubKey,
-                                                                                      coins.vout[it->first.txIn.prevout.n].nValue,
+                                                                     CInputDescriptor(pCoins->vout[it->first.txIn.prevout.n].scriptPubKey,
+                                                                                      pCoins->vout[it->first.txIn.prevout.n].nValue,
                                                                                       CTxIn(COutPoint(it->first.txIn.prevout.hash, it->first.txIn.prevout.n))),
                                                                      rt));
                     }
@@ -4594,7 +4596,7 @@ bool GetUnspentChainTransfers(std::vector<ChainTransferData> &inputDescriptors, 
             }
             else
             {
-                LogPrint("crosschainexports", "%s: cannot retrieve transaction %s from height %u\n", __func__, it->first.txIn.prevout.hash.GetHex().c_str(), coins.nHeight);
+                LogPrint("crosschainexports", "%s: cannot retrieve transaction %s\n", __func__, it->first.txIn.prevout.hash.GetHex().c_str());
             }
         }
         return true;

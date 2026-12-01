@@ -195,6 +195,8 @@ public:
         const std::vector<unsigned char>& ffillBin,
         const CScript& scriptCode,
         uint32_t consensusBranchId) const override;
+
+    virtual bool IsExcludedSigner(uint8_t evalCode, const CTxDestination &dest) const { return false; }
     virtual int CheckEvalCondition(const CC *cond, int fulfilled) const;
 };
 

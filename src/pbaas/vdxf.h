@@ -1765,6 +1765,7 @@ std::string TrimLeading(const std::string &Name, unsigned char ch);
 std::string TrimTrailing(const std::string &Name, unsigned char ch);
 std::string TrimSpaces(const std::string &Name, bool removeDuals=false, const std::string &invalidChars="\\/:*?\"<>|");
 bool HasOnlyUnicodeScalarValues(const std::string &name);
+bool IsValidUTF8String(const std::string &name);
 
 // this deserializes a vector into either a VDXF data object or a VDXF structured
 // object, which may contain one or more VDXF data objects.

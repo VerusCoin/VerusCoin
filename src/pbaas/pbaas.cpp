@@ -4343,7 +4343,7 @@ bool PrecheckCurrencyDefinition(const CTransaction &tx, int32_t outNum, CValidat
 
     uint160 newCurParent = newCurrency.parent;
     std::string cleanName = CleanName(newCurrency.name, newCurParent);
-    if (!HasOnlyUnicodeScalarValues(cleanName))
+    if (!IsValidUTF8String(cleanName))
     {
         return state.Error("Invalid, non-unicode scalar name characters specified in currency definition");
     }

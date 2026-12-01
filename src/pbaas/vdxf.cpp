@@ -170,6 +170,11 @@ bool HasOnlyUnicodeScalarValues(const std::string &name)
     return true;
 }
 
+bool IsValidUTF8String(const std::string &name)
+{
+    return (name.find('\0') == std::string::npos && utf8valid(name.c_str()) == 0 && HasOnlyUnicodeScalarValues(name));
+}
+
 bool CVDXF::HasExplicitParent(const std::string &Name)
 {
     std::string ChainOut;
@@ -1053,7 +1058,7 @@ bool CDataDescriptor::IsValid() const
     // Additional validation: ensure the label contains valid UTF-8
     if (basicValidation && HasLabel())
     {
-        if (utf8valid(label.c_str()) != 0 || !HasOnlyUnicodeScalarValues(label))
+        if (!IsValidUTF8String(label))
         {
             LogPrint("contentmap", "%s: data descriptor label contains invalid UTF-8: %s\n", __func__, label.substr(0, 50).c_str());
             return false;
@@ -1062,7 +1067,7 @@ bool CDataDescriptor::IsValid() const
 
     if (basicValidation && HasMIME())
     {
-        if (utf8valid(mimeType.c_str()) != 0 || !HasOnlyUnicodeScalarValues(mimeType))
+        if (!IsValidUTF8String(mimeType))
         {
             LogPrint("contentmap", "%s: data descriptor MIME type contains invalid UTF-8: %s\n", __func__, mimeType.substr(0, 50).c_str());
             return false;
@@ -1108,7 +1113,7 @@ UniValue CDataDescriptor::ToUniValue() const
         // Create a string from the binary data
         std::string messageStr(objectData.begin(), objectData.end());
 
-        if (utf8valid(messageStr.c_str()) == 0 && HasOnlyUnicodeScalarValues(messageStr)) {
+        if (IsValidUTF8String(messageStr)) {
             // Safe to use as a message string
             UniValue objectDataUni(UniValue::VOBJ);
             objectDataUni.pushKV("message", messageStr);
@@ -1717,7 +1722,7 @@ bool CCredential::IsValid() const
     // Validate UTF-8 in label field
     if (basicValid && !label.empty())
     {
-        if (utf8valid(label.c_str()) != 0 || !HasOnlyUnicodeScalarValues(label))
+        if (!IsValidUTF8String(label))
         {
             return false;
         }

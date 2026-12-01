@@ -3169,6 +3169,7 @@ bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
     ServerTransactionSignatureChecker checker(ptxTo, nIn, amount, cacheStore, *txdata);
     checker.SetIDMap(idMap);
+    checker.SetExcludePublishedSigners(excludePublishedSigners);
     if (!VerifyScript(scriptSig, scriptPubKey, nFlags, checker, consensusBranchId, &error)) {
         return ::error("CScriptCheck(): %s:%u VerifySignature failed: %s", ptxTo->vin[nIn].prevout.hash.GetHex(), ptxTo->vin[nIn].prevout.n, ScriptErrorString(error));
     }
@@ -3390,6 +3391,7 @@ bool ContextualCheckInputs(const CTransaction& tx,
                 // Verify signature
                 CScriptCheck check(*coins, tx, i, flags, cacheStore, consensusBranchId, &txdata, spendTime);
                 check.SetIDMap(idAddresses);
+                check.SetExcludePublishedSigners(IsAfterSecondBridgeCleanupWindowStarts(spendTime));
                 if (pvChecks) {
                     pvChecks->push_back(CScriptCheck());
                     check.swap(pvChecks->back());
@@ -3404,6 +3406,7 @@ bool ContextualCheckInputs(const CTransaction& tx,
                         CScriptCheck check2(*coins, tx, i,
                                             flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS, cacheStore, consensusBranchId, &txdata, spendTime);
                         check2.SetIDMap(idAddresses);
+                        check2.SetExcludePublishedSigners(IsAfterSecondBridgeCleanupWindowStarts(spendTime));
                         if (check2())
                             return state.Invalid(false, REJECT_NONSTANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
                     }
@@ -10708,7 +10711,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                         }
 
                         // get the transaction at the current level as the tx we are currently evaluating
-                        CTransaction curTx = std::get<3>(dependencyStack.back());
+                        const CTransaction &curTx = std::get<3>(dependencyStack.back());
 
                         // increment the current horizontal position, possibly from -1 to 0 or to the next input
                         // then see if we have gone past the number of inputs
@@ -10769,7 +10772,6 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
 
                         vInv.push_back(CInv(MSG_TX, oneTx.first));
                         nRelayedTransactions++;
-                        CTransaction txToSend = oneTx.second;
 
                         {
                             LOCK(cs_mapRelay);
@@ -10781,7 +10783,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                                 vRelayExpiration.pop_front();
                             }
 
-                            auto ret = mapRelay.insert(std::make_pair(oneTx.first, std::make_shared<CTransaction>(txToSend)));
+                            auto ret = mapRelay.insert(std::make_pair(oneTx.first, std::make_shared<CTransaction>(oneTx.second)));
                             if (ret.second) {
                                 vRelayExpiration.push_back(std::make_pair(nNow + 15 * 60 * 1000000, ret.first));
                             }

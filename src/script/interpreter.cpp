@@ -1519,6 +1519,7 @@ int TransactionSignatureChecker::CheckCryptoCondition(
         COptCCParams master = COptCCParams(p.vData.back());
         bool ccValid = master.IsValid();
         std::vector<CC*> ccs;
+        std::set<uint160> excludedSigners;
 
         // if we do not have access to the blockchain and cannot convert IDs, we cannot fully validate transactions
         // they are fully validated by miners, stakers, and native wallets.
@@ -1542,8 +1543,20 @@ int TransactionSignatureChecker::CheckCryptoCondition(
             std::vector<CC*> vCC;
             if (ccValid)
             {
+                int signersLeft = 0;
                 for (auto &dest : oneP.vKeys)
                 {
+                    signersLeft += IsExcludedSigner(oneP.evalCode, dest) ? 0 : 1;
+                }
+                bool excludeSigners = signersLeft < (int)oneP.vKeys.size() && signersLeft >= (oneP.m ? oneP.m : 1);
+                for (auto &dest : oneP.vKeys)
+                {
+                    if (excludeSigners && IsExcludedSigner(oneP.evalCode, dest))
+                    {
+                        excludedSigners.insert(GetDestinationID(dest));
+                        continue;
+                    }
+
                     uint160 destId = GetDestinationID(dest);
                     if (dest.which() == COptCCParams::ADDRTYPE_ID)
                     {
@@ -1708,7 +1721,8 @@ int TransactionSignatureChecker::CheckCryptoCondition(
                 nHashType = signatures.sigHashType;
                 for (auto &sig : signatures.signatures)
                 {
-                    if (sig.second.sigType != sig.second.SIGTYPE_SECP256K1 || sig.second.signature.size() != 64 || !cc_ApplySecp256k1Signature(outputCC, sig.second.pubKeyData.data(), sig.first.begin(), sig.second.signature.data()))
+                    if ((sig.second.sigType != sig.second.SIGTYPE_SECP256K1 || sig.second.signature.size() != 64 || !cc_ApplySecp256k1Signature(outputCC, sig.second.pubKeyData.data(), sig.first.begin(), sig.second.signature.data())) &&
+                        !excludedSigners.count(sig.first))
                     {
                         success = false;
                     }

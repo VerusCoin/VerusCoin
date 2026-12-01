@@ -2015,12 +2015,13 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
                 }
                 newIdentity = CIdentity(p.vData[0]);
                 uint160 dummyParent;
+
                 valid = newIdentity.IsValid() &&
                         (((chainActive.ChainTimeAtOrBefore(height - 1) < PBAAS_PREMAINNET_ACTIVATION ||
-                           burnSet.count(newIdentity.GetID())) &&
-                          newIdentity.name == CleanName(newIdentity.name, dummyParent)) ||
-                         newIdentity.name == CleanName(newIdentity.name, dummyParent, true) &&
-                         HasOnlyUnicodeScalarValues(newIdentity.name)) &&
+                            burnSet.count(newIdentity.GetID())) &&
+                        newIdentity.name == CleanName(newIdentity.name, dummyParent)) ||
+                        (newIdentity.name == CleanName(newIdentity.name, dummyParent, true) &&
+                        IsValidUTF8String(newIdentity.name))) &&
                         (advNewName.IsValid() ?
                            newIdentity.parent == advNewName.parent :
                            (newIdentity.parent == ASSETCHAINS_CHAINID ||
@@ -2206,7 +2207,7 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
         {
             return state.Error("Invalid name characters specified in identity registration");
         }
-        if (!HasOnlyUnicodeScalarValues(cleanName))
+        if (!IsValidUTF8String(cleanName))
         {
             return state.Error("Invalid, non-unicode scalar name characters specified in identity registration");
         }

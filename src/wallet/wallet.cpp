@@ -2403,8 +2403,24 @@ int32_t CWallet::VerusStakeTransaction(CBlock *pBlock, CMutableTransaction &txNe
         // min sigs
         if (p.evalCode == EVAL_STAKEGUARD)
         {
+            // the stake output goes to the guard output's owners; the guard's own key is not one of them
+            CCcontract_info CC;
+            uint160 guardKeyID = CPubKey(ParseHex(CCinit(&CC, EVAL_STAKEGUARD)->CChexstr)).GetID();
+            std::vector<CTxDestination> ownerKeys;
+            for (auto &oneKey : p.vKeys)
+            {
+                if (GetDestinationID(oneKey) != guardKeyID)
+                {
+                    ownerKeys.push_back(oneKey);
+                }
+            }
+            if (!ownerKeys.size())
+            {
+                LogPrintf("%s: no owner destination on stake source\n", __func__);
+                return 0;
+            }
             // "CIdentity" is a dummy object type since an obj is not passed, and it does not make this an identity output
-            txNew.vout[0].scriptPubKey = MakeMofNCCScript(CConditionObj<CIdentity>(0, p.vKeys, p.m));
+            txNew.vout[0].scriptPubKey = MakeMofNCCScript(CConditionObj<CIdentity>(0, ownerKeys, std::min((int)p.m, (int)ownerKeys.size())));
         }
         else
         {

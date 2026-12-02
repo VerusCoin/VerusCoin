@@ -103,12 +103,12 @@ TrieNode::nodeType TrieNode::setType()
 {
     if (raw.size() == 17) return BRANCH;
     if (raw.size() == 2 && !raw[0].empty()) {
-        // HP encoding: high nibble of first byte is the prefix.
-        // 0,1 → extension; 2,3 → leaf.
         unsigned char prefix = raw[0][0] >> 4;
+        if (prefix > 3)
+            throw std::invalid_argument("Invalid trie node path prefix");
         return (prefix >= 2) ? LEAF : EXTENSION;
     }
-    return BRANCH;
+    throw std::invalid_argument("Invalid trie node item count");
 }
 
 void TrieNode::setKey()
@@ -206,87 +206,92 @@ std::vector<unsigned char> RLP::encode(std::vector<std::vector<unsigned char>> i
 // RLP decode
 // ---------------------------------------------------------------------------
 
-RLP::rlpDecoded RLP::decode(std::vector<unsigned char> inputBytes, int depth)
+// Decode one RLP item that starts at p with `avail` bytes available to it.
+// Appends the item's string(s) to `out` and returns the
+// number of bytes the item occupied, so the caller advances instead of copying.
+// this was a rewrite by Claude Fable 5.1 of the original code, reviewed by
+// miketout.
+static size_t decodeItem(const unsigned char *p, size_t avail, int depth, bool topLevel,
+                         std::vector<std::vector<unsigned char>> &out)
 {
-    if (depth > MAX_RLP_DECODE_DEPTH)
+    if (depth > RLP::MAX_RLP_DECODE_DEPTH)
         throw std::invalid_argument("RLP decode: maximum nesting depth exceeded");
 
-    if (inputBytes.empty())
+    if (avail == 0)
         throw std::invalid_argument("RLP decode: empty input");
 
-    const unsigned char* p = inputBytes.data();
-    const size_t total = inputBytes.size();
     const unsigned char first = p[0];
-
-    rlpDecoded output;
 
     if (first <= 0x7f) {
         // Single byte string: the byte is its own value.
-        output.data.push_back({first});
-        output.remainder.assign(p + 1, p + total);
+        out.push_back({first});
+        return 1;
+    }
 
-    } else if (first <= 0xb7) {
+    if (first <= 0xb7) {
         // Short string: 0 to 55 bytes, length = first - 0x80.
         size_t strLen = static_cast<size_t>(first - 0x80);
-        if (1 + strLen > total)
+        if (1 + strLen > avail)
             throw std::invalid_argument("RLP decode: short string overflows input");
         if (strLen == 1 && p[1] < 0x80)
             throw std::invalid_argument("RLP decode: single byte < 0x80 must be self-encoded");
-        output.data.push_back(std::vector<unsigned char>(p + 1, p + 1 + strLen));
-        output.remainder.assign(p + 1 + strLen, p + total);
+        out.push_back(std::vector<unsigned char>(p + 1, p + 1 + strLen));
+        return 1 + strLen;
+    }
 
-    } else if (first <= 0xbf) {
+    if (first <= 0xbf) {
         // Long string: number of length bytes = first - 0xb7.
         size_t lenBytes = static_cast<size_t>(first - 0xb7);
-        if (1 + lenBytes > total)
+        if (1 + lenBytes > avail)
             throw std::invalid_argument("RLP decode: long string length overflows input");
         size_t strLen = decodeBELength(p + 1, lenBytes);
         // Use subtraction to avoid wrapping if strLen is near SIZE_MAX.
-        if (strLen > total - 1 - lenBytes)
+        if (strLen > avail - 1 - lenBytes)
             throw std::invalid_argument("RLP decode: long string payload overflows input");
-        output.data.push_back(std::vector<unsigned char>(p + 1 + lenBytes,
-                                                          p + 1 + lenBytes + strLen));
-        output.remainder.assign(p + 1 + lenBytes + strLen, p + total);
+        out.push_back(std::vector<unsigned char>(p + 1 + lenBytes, p + 1 + lenBytes + strLen));
+        return 1 + lenBytes + strLen;
+    }
 
-    } else if (first <= 0xf7) {
+    size_t headerLen, listLen;
+    if (first <= 0xf7) {
         // Short list: payload length = first - 0xc0.
-        size_t listLen = static_cast<size_t>(first - 0xc0);
-        if (1 + listLen > total)
+        headerLen = 1;
+        listLen = static_cast<size_t>(first - 0xc0);
+        if (1 + listLen > avail)
             throw std::invalid_argument("RLP decode: short list payload overflows input");
-
-        // Recursively decode each item inside the list.
-        std::vector<unsigned char> inner(p + 1, p + 1 + listLen);
-        while (!inner.empty()) {
-            rlpDecoded sub = decode(inner, depth + 1);
-            for (auto& d : sub.data)
-                output.data.push_back(std::move(d));
-            inner = std::move(sub.remainder);
-        }
-        output.remainder.assign(p + 1 + listLen, p + total);
-
     } else {
         // Long list: number of length bytes = first - 0xf7.
         size_t lenBytes = static_cast<size_t>(first - 0xf7);
-        if (1 + lenBytes > total)
+        if (1 + lenBytes > avail)
             throw std::invalid_argument("RLP decode: long list length overflows input");
-        size_t listLen = decodeBELength(p + 1, lenBytes);
-        size_t headerLen = 1 + lenBytes;
+        listLen = decodeBELength(p + 1, lenBytes);
+        headerLen = 1 + lenBytes;
         // Use subtraction to avoid wrapping if listLen is near SIZE_MAX.
-        if (listLen > total - headerLen)
+        if (listLen > avail - headerLen)
             throw std::invalid_argument("RLP decode: long list payload overflows input");
         if (listLen == 0)
             throw std::invalid_argument("RLP decode: long list has zero-length payload");
-
-        std::vector<unsigned char> inner(p + headerLen, p + headerLen + listLen);
-        while (!inner.empty()) {
-            rlpDecoded sub = decode(inner, depth + 1);
-            for (auto& d : sub.data)
-                output.data.push_back(std::move(d));
-            inner = std::move(sub.remainder);
-        }
-        output.remainder.assign(p + headerLen + listLen, p + total);
     }
 
+    const size_t end = headerLen + listLen;
+    if (!topLevel) {
+        // A list inside a list is one item holding its full encoding: a trie branch
+        // carries a child shorter than 32 bytes inline as a nested list, and the walk
+        // decodes that item on its own when it follows it.
+        out.push_back(std::vector<unsigned char>(p, p + end));
+        return end;
+    }
+    size_t pos = headerLen;
+    while (pos < end)
+        pos += decodeItem(p + pos, end - pos, depth + 1, false, out);
+    return end;
+}
+
+RLP::rlpDecoded RLP::decode(std::vector<unsigned char> inputBytes, int depth)
+{
+    rlpDecoded output;
+    size_t consumed = decodeItem(inputBytes.data(), inputBytes.size(), depth, true, output.data);
+    output.remainder.assign(inputBytes.begin() + consumed, inputBytes.end());
     return output;
 }
 
@@ -317,7 +322,14 @@ std::vector<unsigned char> CETHPATRICIABranch::verifyProof(
         const std::vector<unsigned char>& nodeBytes = proof[i];
 
         if (nodeBytes.empty())
+        {
             throw std::invalid_argument("RLP: empty proof node at i=" + std::to_string(i));
+        }
+
+        if (nodeBytes.size() > RLP::MAX_RLP_NODE_SIZE)
+        {
+            throw std::invalid_argument("RLP: proof node too large at i=" + std::to_string(i));
+        }
 
         // Each node must hash (keccak256) to the expected value.
         CKeccack256Writer writer;
@@ -349,6 +361,8 @@ std::vector<unsigned char> CETHPATRICIABranch::verifyProof(
             } else if (!child.empty()) {
                 // Inline (short) embedded node — decode it directly.
                 TrieNode embeddedNode(rlp.decode(child).data);
+                if (embeddedNode.type != TrieNode::LEAF)
+                    throw std::invalid_argument("Embedded node is not a leaf");
                 if (i != proof.size() - 1)
                     throw std::invalid_argument("Additional nodes after embedded branch terminal");
                 if (matchingNibbleLength(embeddedNode.key, key) != embeddedNode.key.size())
@@ -368,14 +382,18 @@ std::vector<unsigned char> CETHPATRICIABranch::verifyProof(
             key.erase(key.begin(), key.begin() + node.key.size());
             const std::vector<unsigned char>& child = node.value;
 
-            if (key.empty()) {
-                // Reached the target node.
+            if (node.type == TrieNode::LEAF) {
+                // Only a leaf ends the path, and it must consume the whole key.
+                if (!key.empty())
+                    throw std::invalid_argument("Key not fully consumed at leaf");
                 if (i != proof.size() - 1)
-                    throw std::invalid_argument("Additional nodes after leaf/extension terminal");
+                    throw std::invalid_argument("Additional nodes after leaf terminal");
                 return child;
             }
 
-            // Extension: child must be a 32-byte hash pointing to the next node.
+            // Extension: the key continues, and the child must be a 32-byte hash pointing to the next node.
+            if (key.empty())
+                throw std::invalid_argument("Key consumed at extension node");
             if (child.size() != wantedHash.size())
                 throw std::invalid_argument("Extension value is not a 32-byte hash");
             memcpy(wantedHash.begin(), child.data(), child.size());

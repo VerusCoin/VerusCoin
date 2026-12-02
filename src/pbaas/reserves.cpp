@@ -11,6 +11,7 @@
 #include "main.h"
 #include "pbaas/pbaas.h"
 #include "pbaas/reserves.h"
+#include "pbaas/clearing_fp.h"
 #include "pbaas/notarization.h"
 #include "rpc/pbaasrpc.h"
 #include "rpc/server.h"
@@ -131,7 +132,8 @@ bool CCrossChainExport::GetExportInfo(const CTransaction &exportTx,
                                       CPBaaSNotarization &exportNotarization,
                                       std::vector<CReserveTransfer> &reserveTransfers,
                                       CValidationState &state,
-                                      CCurrencyDefinition::EProofProtocol hashType) const
+                                      CCurrencyDefinition::EProofProtocol hashType,
+                                      int maxParentLoads) const
 {
     // we can assume that to get here, we have decoded the first output, which is the export output
     // specified in numExportOut, our "this" pointer
@@ -207,22 +209,36 @@ bool CCrossChainExport::GetExportInfo(const CTransaction &exportTx,
                 }
                 else
                 {
-                    CTransaction rtTx;
+                    CTxOut rtOut;
                     COptCCParams rtP;
                     uint256 hashBlk;
-                    if (!(myGetTransaction(exportTx.vin[i].prevout.hash, rtTx, hashBlk) &&
-                            exportTx.vin[i].prevout.n < rtTx.vout.size() &&
-                            rtTx.vout[exportTx.vin[i].prevout.n].scriptPubKey.IsPayToCryptoCondition(rtP) &&
-                            rtP.IsValid() &&
-                            rtP.evalCode == EVAL_RESERVE_TRANSFER &&
-                            rtP.vData.size() &&
-                            (rt = CReserveTransfer(rtP.vData[0])).IsValid()))
+                    bool haveOut;
+                    if (maxParentLoads)
+                    {
+                        // precheck path, cs_main held: resolve without loading the parent, block-store loads budgeted per transaction
+                        haveOut = GetSpentOutput(exportTx.vin[i].prevout, rtOut, PrecheckTxContext().parentLoads, maxParentLoads);
+                    }
+                    else
+                    {
+                        CTransaction rtTx;
+                        haveOut = myGetTransaction(exportTx.vin[i].prevout.hash, rtTx, hashBlk) && exportTx.vin[i].prevout.n < rtTx.vout.size();
+                        if (haveOut)
+                        {
+                            rtOut = rtTx.vout[exportTx.vin[i].prevout.n];
+                        }
+                    }
+                    if (!(haveOut &&
+                          rtOut.scriptPubKey.IsPayToCryptoCondition(rtP) &&
+                          rtP.IsValid() &&
+                          rtP.evalCode == EVAL_RESERVE_TRANSFER &&
+                          rtP.vData.size() &&
+                          (rt = CReserveTransfer(rtP.vData[0])).IsValid()))
                     {
                         return state.Error(strprintf("%s: invalid reserve transfer for export",__func__));
                     }
 
                     reserveTransferCache.Put({exportTx.vin[i].prevout.hash, exportTx.vin[i].prevout.n},
-                                             {hashBlk, CInputDescriptor(rtTx.vout[exportTx.vin[i].prevout.n].scriptPubKey, rtTx.vout[exportTx.vin[i].prevout.n].nValue, CTxIn(exportTx.vin[i].prevout.hash, exportTx.vin[i].prevout.n)), rt});
+                                             {hashBlk, CInputDescriptor(rtOut.scriptPubKey, rtOut.nValue, CTxIn(exportTx.vin[i].prevout.hash, exportTx.vin[i].prevout.n)), rt});
                 }
 
                 if (rt.IsArbitrageOnly())
@@ -356,7 +372,8 @@ bool GetNotarizationFromOutput(const CTransaction tx, int32_t outNum, CValidatio
           p.IsValid() &&
           (p.evalCode == EVAL_ACCEPTEDNOTARIZATION || p.evalCode == EVAL_EARNEDNOTARIZATION) &&
           p.vData.size() &&
-          (outNotarization = CPBaaSNotarization(p.vData[0])).IsValid()))
+          (outNotarization = CPBaaSNotarization(p.vData[0])).IsValid() &&
+          outNotarization.currencyState.IsValid()))
     {
         return state.Error(strprintf("%s: invalid import notarization for import",__func__));
     }
@@ -428,7 +445,12 @@ bool CCrossChainImport::GetImportInfo(const CTransaction &importTx,
     if (pBaseImport->IsSameChain())
     {
         std::tuple<int, CCrossChainExport, CPBaaSNotarization, std::vector<CReserveTransfer>, CCurrencyDefinition::EProofProtocol> cachedExport;
-        if (CCrossChainExport::exportInfoCache.Get(CUTXORef(pBaseImport->exportTxId, pBaseImport->exportTxOutNum), cachedExport))
+        if (pBaseImport->IsDefinitionImport() && !pBaseImport->exportTxId.IsNull())
+        {
+            return state.Error(strprintf("%s: definition import cannot reference an export", __func__));
+        }
+        if (!pBaseImport->IsDefinitionImport() &&
+            CCrossChainExport::exportInfoCache.Get(CUTXORef(pBaseImport->exportTxId, pBaseImport->exportTxOutNum), cachedExport))
         {
             reserveTransfers = std::get<3>(cachedExport);
             ccx = std::get<1>(cachedExport);
@@ -519,7 +541,7 @@ bool CCrossChainImport::GetImportInfo(const CTransaction &importTx,
             {
                 importNotarizationOut++;
             }
-            else if (!importCurDef.IsValid())
+            else if (LogAcceptCategory("crosschainimports") && !importCurDef.IsValid())
             {
                 UniValue jsonTx(UniValue::VOBJ);
                 TxToUniv(importTx, uint256(), jsonTx);
@@ -629,8 +651,10 @@ bool CCrossChainImport::GetImportInfo(const CTransaction &importTx,
                       rootIt->second.stateRoot ==
                         ((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.CheckPartialTransaction(exportTx, &isPartial, optimizeETHProof) &&
                       ((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.TransactionHash() == pBaseImport->exportTxId &&
-                      (((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.type == CPartialTransactionProof::TYPE_ETH ||
-                       ((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.GetProofHeight() == rootIt->second.rootHeight) &&
+                      ((((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.type == CPartialTransactionProof::TYPE_ETH &&
+                        ((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.IsChainProof()) ||
+                       (((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.type != CPartialTransactionProof::TYPE_ETH &&
+                         ((CChainObject<CPartialTransactionProof> *)transactionProof.evidence.chainObjects[0])->object.GetProofHeight() == rootIt->second.rootHeight)) &&
                       exportTx.vout.size() > pBaseImport->exportTxOutNum &&
                       exportTx.vout[pBaseImport->exportTxOutNum].scriptPubKey.IsPayToCryptoCondition(p) &&
                       p.IsValid() &&
@@ -761,8 +785,8 @@ bool CCrossChainImport::GetImportInfo(const CTransaction &importTx,
             for (int i = 0; i < reserveTransfers.size(); i++)
             {
                 nhw1 << reserveTransfers[i];
-                // if this is not the last, add it into the 2nd hash, which should then match the export
-                if (i + 1 < reserveTransfers.size())
+                // all transfers except arbitrage go into the second hash, which must match the export
+                if ((i + arbitrageTransfers.size()) < reserveTransfers.size())
                 {
                     nhw2 << reserveTransfers[i];
                 }
@@ -1083,8 +1107,9 @@ std::vector<CReserveTransfer> CCrossChainImport::GetArbitrageTransfers(const CTr
         CReserveTransfer rt;
         CCrossChainImport cci;
 
-        for (auto &oneIn : tx.vin)
+        for (int i = 0; i < tx.vin.size() && i < (CCurrencyState::MAX_IMPORT_INPUTS_BEFORE_ARBITRAGE + CCurrencyState::MAX_ARBITRAGE_INPUTS); i++)
         {
+            auto &oneIn = tx.vin[i];
             COptCCParams p;
             CTransaction arbTx;
             uint256 arbTxBlockHash;
@@ -1297,6 +1322,11 @@ CCrossChainImport CCrossChainImport::GetPriorImportFromSystem(const CTransaction
 }
 
 LRUCache<std::tuple<uint256, uint32_t, uint32_t, CUTXORef, uint160, uint160>, CCurrencyValueMap> priorConversionCache;
+
+// one clearing per distinct input: a validator reconstructs each import's descriptor about ten times per connect with
+// byte-identical solver inputs. the key is the complete input and the value the result, refusals included; every solve is
+// serialized (callers hold cs_main, the reserve-deposit eval runs under smartTransactionCS), so the cache is not thread safe
+LRUCache<std::vector<int64_t>, std::pair<int, std::vector<int64_t>>> clearingCache(2048);
 
 // returns the best conversion prices for all currencies in a currency converter over a period of time to go from any currency in
 // the converter to the fee currency.
@@ -2048,14 +2078,17 @@ void DumpConvertData(const std::vector<CAmount> &_inputReserves,
 std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &_inputReserves,
                                                     const std::vector<CAmount> &_inputFractional,
                                                     CCurrencyState &_newState,
-                                                    bool promoteExchangeRate,
                                                     bool layerFixActive,
-                                                    bool enhancedUnderflowCheck,
+                                                    uint32_t height,
                                                     CValidationState &state,
                                                     std::vector<std::vector<CAmount>> const *pCrossConversions,
                                                     std::vector<CAmount> *pViaPrices) const
 {
     static arith_uint256 bigSatoshi(SATOSHIDEN);
+
+    bool promoteExchangeRate = ConnectedChains.IsPromoteExchangeRate(height);
+    bool enhancedUnderflowCheck = ConnectedChains.IsEnhancedUnderflowCheck(height);
+    bool layerReserveFixActive = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(std::max((int)height - 1, 0)));
 
     int32_t numCurrencies = currencies.size();
     std::vector<CAmount> inputReserves = _inputReserves;
@@ -2226,7 +2259,7 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
     {
         arith_uint256 weight(weights[i]);
         //printf("%s: %ld\n", __func__, ReserveToNative(inputReserves[i], i));
-        CAmount asNative = ReserveToNative(inputReserves[i], i, promoteExchangeRate);
+        CAmount asNative = ReserveToNative(inputReserves[i], i, promoteExchangeRate, !layerReserveFixActive);
         // if overflow
         if (asNative < 0)
         {
@@ -2346,6 +2379,8 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
     // in each participating layer, in accordance with each currency's relative percentage
     CAmount addSupply = 0;
     CAmount addNormalizedReserves = 0;
+    std::map<uint160, CAmount> reserveInflow;                    // normalized inflow so far, per currency
+
     for (auto &layer : fractionalLayersOut)
     {
         // each layer has a fractional percentage/weight and a total amount, determined by the total of all weights for that layer
@@ -2354,7 +2389,18 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
         // calculate a fractional buy at the total layer ratio for the amount specified
         // and divide the value according to the relative weight of each currency, adding to each entry of fractionalOutMap
         arith_uint256 bigLayerWeight = arith_uint256(layer.first);
-        CAmount totalLayerReserves = ((bigSupply * bigLayerWeight) / bigSatoshi).GetLow64() + addNormalizedReserves;
+        CAmount priorLayerInflow = addNormalizedReserves;
+        if (layerReserveFixActive)
+        {
+            // only earlier flow that landed in currencies still in this layer
+            priorLayerInflow = 0;
+            for (auto &id : layer.second.second)
+            {
+                priorLayerInflow += reserveInflow[id];
+            }
+        }
+
+        CAmount totalLayerReserves = ((bigSupply * bigLayerWeight) / bigSatoshi).GetLow64() + priorLayerInflow;
         addNormalizedReserves += layer.second.first;
         CAmount newSupply = CalculateFractionalOut(layer.second.first, supply + addSupply, totalLayerReserves, layer.first);
         if (newSupply < 0)
@@ -2378,6 +2424,7 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             {
                 idIT->second.first += newSupplyForCurrency;
             }
+            reserveInflow[id] += ((arith_uint256(layer.second.first) * weights[reserveMap[id]]) / bigLayerWeight).GetLow64();
         }
     }
 
@@ -2402,16 +2449,27 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
     addSupply = 0;
     addNormalizedReserves = 0;
     CAmount addNormalizedReservesBB = 0, addNormalizedReservesAB = 0;
+    std::map<uint160, CAmount> reserveOutflowBB, reserveOutflowAB;
 
     // calculate sell both before and after buy through this loop
     for (auto &layer : fractionalLayersIn)
     {
         // first calculate sell before-buy, then after-buy
         arith_uint256 bigLayerWeight(layer.first);
+        CAmount priorOutflowBB = addNormalizedReservesBB, priorOutflowAB = addNormalizedReservesAB;   // negative running totals
+        if (layerReserveFixActive)
+        {
+            priorOutflowBB = priorOutflowAB = 0;
+            for (auto &id : layer.second.second)
+            {
+                priorOutflowBB -= reserveOutflowBB[id];
+                priorOutflowAB -= reserveOutflowAB[id];
+            }
+        }
 
         // before-buy starting point
-        CAmount totalLayerReservesBB = ((bigSupply * bigLayerWeight) / bigSatoshi).GetLow64() + addNormalizedReservesBB;
-        CAmount totalLayerReservesAB = ((arith_uint256(supplyAfterBuy) * bigLayerWeight) / bigSatoshi).GetLow64() + addNormalizedReservesAB;
+        CAmount totalLayerReservesBB = ((bigSupply * bigLayerWeight) / bigSatoshi).GetLow64() + priorOutflowBB;
+        CAmount totalLayerReservesAB = (((layerReserveFixActive ? bigSupply : arith_uint256(supplyAfterBuy)) * bigLayerWeight) / bigSatoshi).GetLow64() + priorOutflowAB;
 
         CAmount newNormalizedReserveBB = CalculateReserveOut(layer.second.first, supply + addSupply, layerFixActive ? totalLayerReservesBB : totalLayerReservesBB + addNormalizedReservesBB, layer.first, enhancedUnderflowCheck);
         CAmount newNormalizedReserveAB = CalculateReserveOut(layer.second.first, supplyAfterBuy + addSupply, layerFixActive ? totalLayerReservesAB : totalLayerReservesAB + addNormalizedReservesAB, layer.first, enhancedUnderflowCheck);
@@ -2453,6 +2511,9 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             {
                 newReservesForCurrencyAB = -newReservesForCurrencyAB;
             }
+
+            reserveOutflowBB[id] += newReservesForCurrencyBB;
+            reserveOutflowAB[id] += newReservesForCurrencyAB;
 
             // initialize or add to the new supply for this currency
             if (idIT == fractionalInMap.end())
@@ -2505,12 +2566,23 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
 
     addSupply = 0;
     addNormalizedReserves = 0;
+    reserveInflow.clear();
 
     // now calculate buy after sell
     for (auto &layer : fractionalLayersOut)
     {
         arith_uint256 bigLayerWeight = arith_uint256(layer.first);
-        CAmount totalLayerReserves = ((arith_uint256(supplyAfterSell) * bigLayerWeight) / bigSatoshi).GetLow64() + addNormalizedReserves;
+        CAmount priorLayerInflow = addNormalizedReserves;
+        if (layerReserveFixActive)
+        {
+            priorLayerInflow = 0;
+            for (auto &id : layer.second.second)
+            {
+                priorLayerInflow += reserveInflow[id];
+            }
+        }
+
+        CAmount totalLayerReserves = (((layerReserveFixActive ? bigSupply : arith_uint256(supplyAfterSell)) * bigLayerWeight) / bigSatoshi).GetLow64() + priorLayerInflow;
         addNormalizedReserves += layer.second.first;
         CAmount newSupply = CalculateFractionalOut(layer.second.first, supplyAfterSell + addSupply, totalLayerReserves, layer.first);
         arith_uint256 bigNewSupply(newSupply);
@@ -2528,6 +2600,7 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             }
 
             idIT->second.second += ((bigNewSupply * weights[reserveMap[id]]) / bigLayerWeight).GetLow64();
+            reserveInflow[id] += ((arith_uint256(layer.second.first) * weights[reserveMap[id]]) / bigLayerWeight).GetLow64();
         }
     }
 
@@ -2566,7 +2639,17 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             }
 
             fractionalSizes[i] += fractionDelta;
-            rates[i] = ((arith_uint256(inputReserve) * bigSatoshi) / arith_uint256(fractionalSizes[i])).GetLow64();
+
+            // the pool sells fractional at this price, so once active it is rounded up, never down, and the
+            // integer price can no longer clear a net buy below the curve
+            arith_uint256 bigBuyNumerator = arith_uint256(inputReserve) * bigSatoshi;
+            arith_uint256 bigFractionalSize(fractionalSizes[i]);
+            arith_uint256 bigBuyRate = bigBuyNumerator / bigFractionalSize;
+            if (layerReserveFixActive && (bigBuyRate * bigFractionalSize) != bigBuyNumerator)
+            {
+                bigBuyRate += 1;
+            }
+            rates[i] = bigBuyRate.GetLow64();
 
             // add the new reserve and supply to the currency
             newState.supply = newState.AddToSupply(fractionDelta);
@@ -2574,7 +2657,7 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             // all reserves have been calculated using a substituted value, which was 1:1 for native initially
             if (inputFractional[i])
             {
-                CAmount intermed = NativeToReserveRaw(fractionDelta, rates[i], promoteExchangeRate);
+                CAmount intermed = NativeToReserveRaw(fractionDelta, rates[i], promoteExchangeRate, !layerReserveFixActive);
                 if (intermed == -1)
                 {
                     printf("%s: fractional conversion overflow\n", __func__);
@@ -2592,7 +2675,7 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
         else if (fractionalInIT != fractionalInMap.end())
         {
             arith_uint256 bigReserveDelta(fractionalInIT->second.first);
-            CAmount adjustedReserveDelta = NativeToReserve(((bigReserveDelta + arith_uint256(fractionalInIT->second.second)) >> 1).GetLow64(), i, promoteExchangeRate);
+            CAmount adjustedReserveDelta = NativeToReserve(((bigReserveDelta + arith_uint256(fractionalInIT->second.second)) >> 1).GetLow64(), i, promoteExchangeRate, !layerReserveFixActive);
             if (adjustedReserveDelta == -1)
             {
                 printf("%s: fractional conversion overflow\n", __func__);
@@ -2675,7 +2758,7 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             std::vector<CAmount> _viaPrices;
             std::vector<CAmount> &viaPrices(pViaPrices ? *pViaPrices : _viaPrices);
             CCurrencyState intermediateState = newState;
-            viaPrices = intermediateState.ConvertAmounts(scratchValues, fractionsToConvert, newState, promoteExchangeRate, layerFixActive, enhancedUnderflowCheck, state);
+            viaPrices = intermediateState.ConvertAmounts(scratchValues, fractionsToConvert, newState, layerFixActive, height, state);
         }
     }
 
@@ -2691,6 +2774,196 @@ std::vector<CAmount> CCurrencyState::ConvertAmounts(const std::vector<CAmount> &
             rates[i] = PriceInReserve(i);
         }
     }
+    return rates;
+}
+
+// one clearing price per reserve for every conversion in an import. prices are in the conversionPrice convention
+// (reserve per unit, times SATOSHIDEN). inputs follow ConvertAmounts: inputReserves[i] is reserve i converting to units
+// (including the first legs of via conversions, which pCrossConversions then routes on as sells of the units bought),
+// inputFractional[i] is units converting to reserve i
+std::vector<CAmount> CCurrencyState::ClearConversions(const std::vector<CAmount> &inputReserves,
+                                                      const std::vector<CAmount> &inputFractional,
+                                                      CCurrencyState &_newState,
+                                                      uint32_t height,
+                                                      CValidationState &state,
+                                                      const std::vector<std::vector<CAmount>> *pCrossConversions,
+                                                      std::vector<CAmount> *pViaPrices,
+                                                      const std::vector<CAmount> *pLiquidityFees,
+                                                      CAmount burnedLiquidityUnits) const
+{
+    int32_t numCurrencies = currencies.size();
+    std::vector<CAmount> initialRates = PricesInReserve();
+
+    if (inputReserves.size() != numCurrencies || inputFractional.size() != numCurrencies ||
+        (pCrossConversions && pCrossConversions->size() != numCurrencies))
+    {
+        state.Error(std::string(__func__) + " invalid starting conditions");
+        return initialRates;
+    }
+    bool haveConversion = false;
+    for (int i = 0; i < numCurrencies; i++)
+    {
+        if (inputReserves[i] < 0 || inputFractional[i] < 0 || (pCrossConversions && (*pCrossConversions)[i].size() != numCurrencies))
+        {
+            state.Error(std::string(__func__) + " invalid starting conditions");
+            return initialRates;
+        }
+        haveConversion = haveConversion || inputReserves[i] || inputFractional[i];
+    }
+    if (!haveConversion)
+    {
+        _newState = *this;
+        return initialRates;
+    }
+
+    // a state with no supply or an empty reserve has no curve to clear on; those keep the legacy pricing
+    bool degenerate = supply <= 0;
+    for (int i = 0; i < numCurrencies && !degenerate; i++)
+    {
+        degenerate = reserves[i] <= 0 || weights[i] <= 0;
+    }
+    if (degenerate)
+    {
+        return ConvertAmounts(inputReserves, inputFractional, _newState, true, height, state, pCrossConversions, pViaPrices);
+    }
+
+    std::vector<int64_t> weightsAsAmounts(weights.begin(), weights.end());
+    std::vector<CAmount> rates;
+    clearingfp::ClearStats clearingStats;
+    std::vector<int64_t> clearingKey;
+    clearingKey.reserve(6 + 4 * numCurrencies + (pCrossConversions ? numCurrencies * (numCurrencies + 1) : 0));
+    clearingKey.push_back(numCurrencies);
+    clearingKey.push_back(supply);
+    clearingKey.push_back(pCrossConversions ? 1 : 0);
+    clearingKey.insert(clearingKey.end(), reserves.begin(), reserves.end());
+    clearingKey.insert(clearingKey.end(), weightsAsAmounts.begin(), weightsAsAmounts.end());
+    clearingKey.insert(clearingKey.end(), inputReserves.begin(), inputReserves.end());
+    clearingKey.insert(clearingKey.end(), inputFractional.begin(), inputFractional.end());
+    if (pCrossConversions)
+    {
+        for (auto &oneRow : *pCrossConversions)
+        {
+            clearingKey.push_back(oneRow.size());
+            clearingKey.insert(clearingKey.end(), oneRow.begin(), oneRow.end());
+        }
+    }
+    std::pair<int, std::vector<int64_t>> cachedClearing;
+    int clearingError;
+    if (clearingCache.Get(clearingKey, cachedClearing))
+    {
+        clearingError = cachedClearing.first;
+        rates = cachedClearing.second;
+    }
+    else
+    {
+        clearingError = clearingfp::Clear(reserves, weightsAsAmounts, supply, inputReserves, inputFractional, pCrossConversions, rates, clearingStats);
+        clearingCache.Put(clearingKey, std::make_pair(clearingError, clearingError == clearingfp::ERR_NONE ? rates : std::vector<int64_t>()));
+    }
+    if (clearingError == clearingfp::ERR_EMPTIES)
+    {
+        state.Error(std::string(__func__) + " conversion empties a reserve");
+        return initialRates;
+    }
+    else if (clearingError != clearingfp::ERR_NONE)
+    {
+        state.Error(std::string(__func__) + (clearingError == clearingfp::ERR_INPUT ? " invalid starting conditions" :
+                                             clearingError == clearingfp::ERR_UNCERTIFIED ? " clearing not certified" : " clearing price out of range"));
+        return initialRates;
+    }
+    if (LogAcceptCategory("conversion"))
+    {
+        LogPrintf("%s: cleared %d currencies, %d exponentials\n", __func__, (int)numCurrencies, clearingStats.exponentials);
+    }
+
+    // the end state from the integer payouts at the clearing prices, as the caller will pay them
+    CCurrencyState newState = *this;
+    std::vector<CAmount> viaUnits(numCurrencies, 0);
+    if (pCrossConversions)
+    {
+        for (int j = 0; j < numCurrencies; j++)
+        {
+            for (int k = 0; k < numCurrencies; k++)
+            {
+                if ((*pCrossConversions)[j][k])
+                {
+                    CAmount units = ReserveToNativeRaw((*pCrossConversions)[j][k], rates[j]);
+                    if (units < 0 || units > INT64_MAX - viaUnits[k])
+                    {
+                        state.Error(std::string(__func__) + " via conversion overflow");
+                        return initialRates;
+                    }
+                    viaUnits[k] += units;
+                }
+            }
+        }
+    }
+
+    CAmount totalUnitsBought = 0, totalUnitsSold = 0;
+
+    for (int i = 0; i < numCurrencies; i++)
+    {
+        // every operand is a non-negative CAmount, so each test is arranged to stay in range: the sells including via units,
+        // the end reserve against the emptying bound and against INT64_MAX
+        if (viaUnits[i] > INT64_MAX - inputFractional[i])
+        {
+            state.Error(std::string(__func__) + " conversion overflow");
+            return initialRates;
+        }
+        CAmount unitsSold = inputFractional[i] + viaUnits[i];
+        CAmount unitsBought = ReserveToNativeRaw(inputReserves[i], rates[i]);
+        CAmount reserveOut = NativeToReserveRaw(unitsSold, rates[i]);
+        if (unitsBought < 0 || reserveOut < 0 ||
+            reserveOut - inputReserves[i] >= newState.reserves[i] ||
+            inputReserves[i] - reserveOut > INT64_MAX - newState.reserves[i] ||
+            unitsBought > INT64_MAX - totalUnitsBought ||
+            unitsSold > INT64_MAX - totalUnitsSold)
+        {
+            state.Error(std::string(__func__) + " conversion overflow or emptied reserve");
+            return initialRates;
+        }
+        newState.reserves[i] += inputReserves[i] - reserveOut;
+        totalUnitsBought += unitsBought;
+        totalUnitsSold += unitsSold;
+    }
+    // the end supply from the totals: more units sold than exist, or a supply past INT64_MAX, is refused
+    if (newState.supply < 0 ||
+        (totalUnitsBought >= totalUnitsSold ? totalUnitsBought - totalUnitsSold > INT64_MAX - newState.supply
+                                            : totalUnitsSold - totalUnitsBought > newState.supply))
+    {
+        state.Error(std::string(__func__) + " conversion overflow");
+        return initialRates;
+    }
+    newState.supply += totalUnitsBought - totalUnitsSold;
+
+    if (pViaPrices)
+    {
+        *pViaPrices = rates;
+    }
+    // with the liquidity fees the import leaves in the basket, the conversions must not end below the curve the import
+    // started on. one price per reserve can cost the pool about (two-way flow) x (satoshi / price)^2 to rounding, which
+    // exceeds the fees only where a reserve trades at a few hundred satoshis a unit or less; such an import is refused and
+    // its conversions refund. the caller has already burned burnedLiquidityUnits out of this state's supply, so the curve
+    // the import started on has them back
+    if (pLiquidityFees)
+    {
+        std::vector<CAmount> endReserves(newState.reserves);
+        for (int i = 0; i < numCurrencies && i < (int)pLiquidityFees->size(); i++)
+        {
+            if ((*pLiquidityFees)[i] < 0 || (*pLiquidityFees)[i] > INT64_MAX - endReserves[i])
+            {
+                state.Error(std::string(__func__) + " conversion overflow");
+                return initialRates;
+            }
+            endReserves[i] += (*pLiquidityFees)[i];
+        }
+        if (burnedLiquidityUnits < 0 || burnedLiquidityUnits > INT64_MAX - supply ||
+            clearingfp::EndsBelowCurve(reserves, weightsAsAmounts, supply + burnedLiquidityUnits, endReserves, newState.supply))
+        {
+            state.Error(std::string(__func__) + " conversions end below the starting curve");
+            return initialRates;
+        }
+    }
+    _newState = newState;
     return rates;
 }
 
@@ -3112,7 +3385,7 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
 
                         bool updatedChecks = ConnectedChains.CheckZeroViaOnlyPostLaunch(nHeight);
 
-                        if ((IsBridgeCleanupWindowOpen(chainActive.ChainTimeAtOrBefore(nHeight)) &&
+                        if ((IsBridgeCleanupWindowOpen(chainActive.ChainTimeAtOrBefore(nHeight - 1)) &&
                              checkState.IsLaunchConfirmed())||
                             (updatedChecks &&
                              isClearLaunch &&
@@ -3394,11 +3667,6 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                         {
                             importGeneratedCurrency.valueMap[ASSETCHAINS_CHAINID] += gatewayDeposits.valueMap[ASSETCHAINS_CHAINID];
                         }
-
-                        for (auto &oneOutCur : cci.totalReserveOutMap.valueMap)
-                        {
-                            AddReserveOutput(oneOutCur.first, oneOutCur.second);
-                        }
                     }
                 }
                 break;
@@ -3450,7 +3718,191 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                     }
                     if (ConnectedChains.notarySystems.count(of.currencyID))
                     {
-                        flags |= IS_CHAIN_NOTARIZATION;
+                        // the protocol exemption belongs to finalizations that carry notary work: a confirmation, a
+                        // rejection or pending with evidence outputs, or declared evidence inputs that are really
+                        // evidence or finalization outputs. A bare rejection (a stale notarization is rejected with
+                        // no evidence) or a declared input that is neither costs nothing to make and earns nothing
+                        bool hasEvidenceInputs = false;
+                        for (auto oneIn : of.evidenceInputs)
+                        {
+                            const CCoins *inCoins = (oneIn >= 0 && oneIn < tx.vin.size()) ? view.AccessCoins(tx.vin[oneIn].prevout.hash) : nullptr;
+                            COptCCParams inP;
+                            if (inCoins &&
+                                inCoins->IsAvailable(tx.vin[oneIn].prevout.n) &&
+                                inCoins->vout[tx.vin[oneIn].prevout.n].scriptPubKey.IsPayToCryptoCondition(inP) &&
+                                inP.IsValid() &&
+                                (inP.evalCode == EVAL_NOTARY_EVIDENCE || inP.evalCode == EVAL_FINALIZE_NOTARIZATION))
+                            {
+                                hasEvidenceInputs = true;
+                                break;
+                            }
+                        }
+
+                        // a pending finalization with evidence outputs earns the exemption only when that evidence carries a
+                        // verified notary signature for the finalized output, while this notary system requires signatures.
+                        // TODO AUTONOTARIZATION: reenable when autonotarization is reenabled
+                        bool pendingWithEvidence = !of.output.hash.IsNull() && !of.IsConfirmed() && !of.IsRejected() && of.evidenceOutputs.size();
+                        bool evidenceQualifies = pendingWithEvidence;
+                        if (pendingWithEvidence)
+                        {
+                            CCurrencyDefinition notaryCur = ConnectedChains.GetCachedCurrency(of.currencyID);
+                            bool signaturesRequired = !notaryCur.IsValid() ||
+                                                      notaryCur.proofProtocol != notaryCur.PROOF_PBAASMMR ||
+                                                      notaryCur.notarizationProtocol != notaryCur.NOTARIZATION_AUTO ||
+                                                      IsAfterBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(nHeight - 1));
+                            if (signaturesRequired)
+                            {
+                                evidenceQualifies = false;
+                                CTransaction notarizationTx;
+                                uint256 notarizationBlkHash;
+                                CPBaaSNotarization notarization;
+                                if (notaryCur.IsValid() &&
+                                    of.output.GetOutputTransaction(notarizationTx, notarizationBlkHash) &&
+                                    notarizationTx.vout.size() > of.output.n &&
+                                    (notarization = CPBaaSNotarization(notarizationTx.vout[of.output.n].scriptPubKey)).IsValid() &&
+                                    notarization.SetMirror(false))
+                                {
+                                    // the same hash, notary set and minimum the finalization precheck uses
+                                    const CCurrencyDefinition &sigCur = (IsVerusActive() || !ConnectedChains.notarySystems.count(of.currencyID)) ?
+                                                                            notaryCur : ConnectedChains.ThisChain();
+                                    CNativeHashWriter hw((sigCur.IsGateway() &&
+                                                          sigCur.launchSystemID == ASSETCHAINS_CHAINID &&
+                                                          sigCur.proofProtocol == sigCur.PROOF_ETHNOTARIZATION) ?
+                                                             notaryCur.PROOF_ETHNOTARIZATION : sigCur.PROOF_PBAASMMR);
+                                    hw << notarization;
+                                    uint256 objHash = hw.GetHash();
+                                    auto notarySet = sigCur.GetNotarySet();
+                                    for (auto oneOut : of.evidenceOutputs)
+                                    {
+                                        COptCCParams eP;
+                                        CNotaryEvidence oneEvidence;
+                                        std::map<CIdentityID, CIdentitySignature> rejects, confirms;
+                                        if (oneOut >= 0 &&
+                                            oneOut < tx.vout.size() &&
+                                            tx.vout[oneOut].scriptPubKey.IsPayToCryptoCondition(eP) &&
+                                            eP.IsValid() &&
+                                            eP.evalCode == EVAL_NOTARY_EVIDENCE &&
+                                            eP.vData.size() &&
+                                            (oneEvidence = CNotaryEvidence(eP.vData[0])).IsValid() &&
+                                            oneEvidence.output == of.output &&
+                                            oneEvidence.GetNotarySignatures().size() &&
+                                            oneEvidence.CheckSignatureConfirmation(objHash, hw.GetHashType(), notarySet, sigCur.MinimumNotariesConfirm(), nHeight - 1,
+                                                                                   nullptr, &rejects, &confirms) != CNotaryEvidence::STATE_INVALID &&
+                                            (rejects.size() || confirms.size()))
+                                        {
+                                            // the exemption, like admission, needs a signature that is not already pending for
+                                            // this notarization in chain or mempool, unless this transaction spends that pending
+                                            std::set<CIdentityID> newSigners;
+                                            for (auto &oneSig : confirms)
+                                            {
+                                                newSigners.insert(oneSig.first);
+                                            }
+                                            for (auto &oneSig : rejects)
+                                            {
+                                                newSigners.insert(oneSig.first);
+                                            }
+                                            std::set<CUTXORef> spentByThisTx;
+                                            for (auto &oneIn : tx.vin)
+                                            {
+                                                spentByThisTx.insert(CUTXORef(oneIn.prevout));
+                                            }
+                                            // standing pendings for this output, in chain or mempool, each read from the index value's script;
+                                            // their evidence outputs resolve through the view (UTXO set and mempool), never the block store, so
+                                            // no planted pending's size enters the cost and nothing here can refuse for cost
+                                            uint160 pendingKey = CCrossChainRPCData::GetConditionID(CObjectFinalization::ObjectFinalizationPendingKey(),
+                                                                                                    of.output.hash,
+                                                                                                    of.output.n);
+                                            auto eraseSigners = [&newSigners, &of](const uint256 &priorHash, const CTxOut &evidenceOut)
+                                            {
+                                                COptCCParams evP;
+                                                CNotaryEvidence priorEvidence;
+                                                if (evidenceOut.scriptPubKey.IsPayToCryptoCondition(evP) &&
+                                                    evP.IsValid() &&
+                                                    evP.evalCode == EVAL_NOTARY_EVIDENCE &&
+                                                    evP.vData.size() &&
+                                                    (priorEvidence = CNotaryEvidence(evP.vData[0])).IsValid() &&
+                                                    (priorEvidence.output == of.output ||
+                                                     (priorEvidence.output.hash.IsNull() &&
+                                                      priorHash == of.output.hash &&
+                                                      priorEvidence.output.n == of.output.n)))
+                                                {
+                                                    for (auto &oneNotarySig : priorEvidence.GetNotarySignatures())
+                                                    {
+                                                        for (auto &oneSig : oneNotarySig.signatures)
+                                                        {
+                                                            newSigners.erase(oneSig.first);
+                                                        }
+                                                    }
+                                                }
+                                            };
+                                            std::vector<std::pair<CInputDescriptor, uint32_t>> standingPendings;
+                                            ConnectedChains.GetUnspentByIndex(pendingKey, standingPendings, false);
+                                            for (auto &onePending : standingPendings)
+                                            {
+                                                const COutPoint &priorOut = onePending.first.txIn.prevout;
+                                                COptCCParams priorP;
+                                                CObjectFinalization priorOF;
+                                                if (priorOut.hash == tx.GetHash() ||
+                                                    spentByThisTx.count(CUTXORef(priorOut)) ||
+                                                    !(onePending.first.scriptPubKey.IsPayToCryptoCondition(priorP) &&
+                                                      priorP.IsValid() &&
+                                                      priorP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                                                      priorP.vData.size() &&
+                                                      (priorOF = CObjectFinalization(priorP.vData[0])).IsValid()))
+                                                {
+                                                    continue;
+                                                }
+                                                const CCoins *priorCoins = view.AccessCoins(priorOut.hash);
+                                                std::set<int32_t> priorEvidenceOuts(priorOF.evidenceOutputs.begin(), priorOF.evidenceOutputs.end());
+                                                for (auto oneEvidenceOut : priorEvidenceOuts)
+                                                {
+                                                    if (priorCoins && oneEvidenceOut >= 0 && priorCoins->IsAvailable(oneEvidenceOut))
+                                                    {
+                                                        eraseSigners(priorOut.hash, priorCoins->vout[oneEvidenceOut]);
+                                                    }
+                                                }
+                                            }
+                                            // a pending on the notarization's own transaction references its output with a null hash and is
+                                            // indexed under that form, so it is read from the notarization transaction already in hand
+                                            const CCoins *notarizationCoins = view.AccessCoins(of.output.hash);
+                                            for (int ownOut = 0; notarizationCoins && ownOut < notarizationTx.vout.size(); ownOut++)
+                                            {
+                                                COptCCParams ownP;
+                                                CObjectFinalization ownOF;
+                                                if (notarizationCoins->IsAvailable(ownOut) &&
+                                                    !spentByThisTx.count(CUTXORef(of.output.hash, ownOut)) &&
+                                                    notarizationTx.vout[ownOut].scriptPubKey.IsPayToCryptoCondition(ownP) &&
+                                                    ownP.IsValid() &&
+                                                    ownP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                                                    ownP.vData.size() &&
+                                                    (ownOF = CObjectFinalization(ownP.vData[0])).IsValid() &&
+                                                    ownOF.IsPending() &&
+                                                    ownOF.output.hash.IsNull() &&
+                                                    ownOF.output.n == of.output.n)
+                                                {
+                                                    for (auto oneEvidenceOut : std::set<int32_t>(ownOF.evidenceOutputs.begin(), ownOF.evidenceOutputs.end()))
+                                                    {
+                                                        if (oneEvidenceOut >= 0 && oneEvidenceOut < notarizationTx.vout.size())
+                                                        {
+                                                            eraseSigners(of.output.hash, notarizationTx.vout[oneEvidenceOut]);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (newSigners.size())
+                                            {
+                                                evidenceQualifies = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (of.output.hash.IsNull() || of.IsConfirmed() || evidenceQualifies || hasEvidenceInputs)
+                        {
+                            flags |= IS_CHAIN_NOTARIZATION;
+                        }
                     }
                 }
                 break;
@@ -3592,8 +4044,8 @@ CReserveTransfer CReserveTransfer::GetRefundTransfer(bool clearCrossSystem, bool
         // convert full ID destinations to normal ID outputs, since it's refund, full ID will be on this chain already
         if (rt.destination.type == CTransferDestination::DEST_FULLID)
         {
-            CIdentity(rt.destination.destination);
-            rt.destination = CTransferDestination(CTransferDestination::DEST_ID, rt.destination.destination);
+            CIdentity curIdentity(rt.destination.destination);
+            rt.destination = CTransferDestination(CTransferDestination::DEST_ID, ::AsVector(curIdentity.GetID()));
         }
 
         // if we are clipping a second leg, ensure the destination is valid and recover the fees
@@ -3647,7 +4099,19 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
     bool makeNormalOutput = true;
     uint160 systemDestID = destSystem.GetID();
 
+    // from the second window, a next leg that could jam a destination system on import is paid out on this chain instead,
+    // so no transfer the chain accepted at creation can wedge an import thread
+    bool payoutOnFailure = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(std::max((int)height - 1, 0)));
+
     CTxDestination dest = TransferDestinationToDestination(destination);
+
+    if (payoutOnFailure && destination.TypeNoFlags() == destination.DEST_RAW)
+    {
+        // a raw destination has no address on this chain; creation requires a compatible auxiliary destination for it
+        // (PrecheckReserveTransfer), and that is where a raw-addressed payout on this chain goes
+        dest = GetCompatibleAuxDestination(destination, (CCurrencyDefinition::EProofProtocol)destSystem.proofProtocol);
+    }
+
     CCurrencyDefinition exportCurDef;
     if (HasNextLeg())
     {
@@ -3713,9 +4177,12 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                 }
                 else
                 {
-                    printf("%s: Invalid currency export to system: %s\n", __func__, EncodeDestination(CIdentityID(nextDest.GetID())).c_str());
-                    LogPrintf("%s: Invalid currency export to system: %s\n", __func__, EncodeDestination(CIdentityID(nextDest.GetID())).c_str());
-                    return false;
+                    LogPrintf("%s: Invalid currency export to system %s%s\n", __func__, EncodeDestination(CIdentityID(nextDest.GetID())).c_str(), payoutOnFailure ? ", paying out on this chain" : "");
+                    if (!payoutOnFailure)
+                    {
+                        return false;
+                    }
+                    makeNormalOutput = true;
                 }
             }
             // if we're supposed to export the destination identity, do so
@@ -3728,13 +4195,16 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                     !(fullID = CIdentity::LookupIdentity(GetDestinationID(dest), height - 1)).IsValid() ||
                     destination.gatewayID == ASSETCHAINS_CHAINID)
                 {
-                    printf("%s: Invalid export identity or identity not found for %s\n", __func__, EncodeDestination(dest).c_str());
-                    LogPrintf("%s: Invalid export identity or identity not found for %s\n", __func__, EncodeDestination(dest).c_str());
-                    return false;
+                    LogPrintf("%s: Invalid export identity or identity not found for %s%s\n", __func__, EncodeDestination(dest).c_str(), payoutOnFailure ? ", paying out on this chain" : "");
+                    if (!payoutOnFailure)
+                    {
+                        return false;
+                    }
+                    makeNormalOutput = true;
                 }
-                if (CCurrencyDefinition::IsValidDefinitionImport(sourceSystem, destSystem, fullID.parent.IsNull() ? VERUS_CHAINID : fullID.parent, height) &&
-                    ((systemDestID != sourceSystem.GetID() && systemDestID != ASSETCHAINS_CHAINID) ||
-                     CCurrencyDefinition::IsValidDefinitionImport(destSystem, nextDest, fullID.parent.IsNull() ? VERUS_CHAINID : fullID.parent, height)))
+                else if (CCurrencyDefinition::IsValidDefinitionImport(sourceSystem, destSystem, fullID.parent.IsNull() ? VERUS_CHAINID : fullID.parent, height) &&
+                         ((systemDestID != sourceSystem.GetID() && systemDestID != ASSETCHAINS_CHAINID) ||
+                          CCurrencyDefinition::IsValidDefinitionImport(destSystem, nextDest, fullID.parent.IsNull() ? VERUS_CHAINID : fullID.parent, height)))
                 {
                     fullID.contentMap.clear();
                     fullID.contentMultiMap.clear();
@@ -3822,13 +4292,29 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                                     ConnectedChains.GetCachedCurrency(destination.gatewayID) :
                                     ConnectedChains.ThisChain();
 
-            if (!nextSys.IsValid() ||
-                (destination.gatewayID != ASSETCHAINS_CHAINID &&
-                 (nextLegTransfer.feeCurrencyID != nextSys.GetID())))
+            // the pass-through output this leg becomes is prechecked by the chain; from the second window a leg that would
+            // fail there is paid out on this chain instead. the conditions mirror PrecheckReserveTransfer for that output
+            bool feeCurrencyOk = nextSys.IsValid() &&
+                                 (destination.gatewayID == ASSETCHAINS_CHAINID || nextLegTransfer.feeCurrencyID == nextSys.GetID());
+            if (!feeCurrencyOk && !payoutOnFailure)
             {
-                printf("%s: Invalid fee currency for next leg of transfer %s\n", __func__, nextLegTransfer.ToUniValue().write(1,2).c_str());
                 LogPrintf("%s: Invalid fee currency for next leg of transfer %s\n", __func__, nextLegTransfer.ToUniValue().write(1,2).c_str());
                 return false;
+            }
+            CDataStream ds(SER_DISK, PROTOCOL_VERSION);
+            bool nextLegOk = feeCurrencyOk &&
+                             (!payoutOnFailure ||
+                              (!(IsMint() && nextLegTransfer.IsCurrencyExport()) &&                                                                 // a minted currency export never registers (A)
+                               !(nextSys.IsGateway() && ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisableGatewayCrossChainKey())) &&
+                               !(nextSys.GetID() != ASSETCHAINS_CHAINID && ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisablePBaaSCrossChainKey())) && // cross-chain keys (C)
+                               (!nextLegTransfer.IsIdentityExport() || GetSerializeSize(ds, nextLegTransfer) <= MAX_IDENTITYEXPORT_SIZE) &&         // identity size at import height (D)
+                               nextSys.IsValidTransferDestinationType(nextLegTransfer.destination.TypeNoFlags()) &&                               // destination type for the next system (E)
+                               (nextSys.proofProtocol != CCurrencyDefinition::PROOF_ETHNOTARIZATION ||                                            // §344's Ethereum rule (E')
+                                nextLegTransfer.destination.TypeNoFlags() == CTransferDestination::DEST_ETH ||
+                                (nextLegTransfer.IsCurrencyExport() && nextLegTransfer.destination.TypeNoFlags() == CTransferDestination::DEST_REGISTERCURRENCY))));
+            if (!nextLegOk)
+            {
+                LogPrintf("%s: next leg cannot be imported by its destination system, paying out on this chain: %s\n", __func__, nextLegTransfer.ToUniValue().write(1,2).c_str());
             }
 
             CAmount feeConversionRate = 0;
@@ -3840,7 +4326,7 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                 std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> pbnTuple;
                 if (chainActive.Height() > height)
                 {
-                    pbnTuple = GetLastConfirmedNotarization(nextSysID, height);
+                    pbnTuple = GetLastConfirmedNotarization(nextSysID, height, true);
                 }
                 if (GetNotarizationData(nextSysID, cnd) && cnd.vtx.size())
                 {
@@ -3872,7 +4358,11 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                 txImportFee = INT64_MAX;
             }
 
-            if ((nextSys.GetID() == ASSETCHAINS_CHAINID && nextLegTransfer.nFees < nextSys.GetTransactionTransferFee()) ||
+            bool nextLegDestUsable = nextLegOk && (IsCurrencyExport() || IsIdentityExport() ||
+                                        HasCompatibleDestination(nextLegTransfer.destination, (CCurrencyDefinition::EProofProtocol)nextSys.proofProtocol));
+
+            if (!nextLegDestUsable ||
+                (nextSys.GetID() == ASSETCHAINS_CHAINID && nextLegTransfer.nFees < nextSys.GetTransactionTransferFee()) ||
                 (nextSys.GetID() != ASSETCHAINS_CHAINID && nextLegTransfer.nFees < txImportFee))
             {
                 LogPrintf("%s: Insufficient fee currency for next leg of transfer %s\nFee Required: %s\ntxid: %s\n", __func__, nextLegTransfer.ToUniValue().write(1,2).c_str(),
@@ -3938,6 +4428,10 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
             }
             else
             {
+                if (dest.which() == COptCCParams::ADDRTYPE_SH)
+                {
+                    dest = CIdentityID(ASSETCHAINS_CHAINID);
+                }
                 std::vector<CTxDestination> dests = std::vector<CTxDestination>({dest});
                 CTokenOutput ro = CTokenOutput(reserves);
                 txOut = CTxOut(nativeAmount, MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, dests, 1, &ro)));
@@ -4271,7 +4765,8 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                                                                     const CTransferDestination &feeRecipient,
                                                                     const CTransferDestination &blockNotarizer,
                                                                     const uint256 &entropy,
-                                                                    bool finalValidation)
+                                                                    bool finalValidation,
+                                                                    bool refundRetry)
 {
     std::vector<CTxOut> vOldOutputs = vOutputs;
 
@@ -4292,7 +4787,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
     bool isFractional = importCurrencyDef.IsFractional();
 
     int arbitrageCount = 0;
-    int maxArbitrage = importCurrencyState.IsFractional() && importCurrencyState.IsLaunchCompleteMarker() ? 10 : 0;
+    int maxArbitrage = importCurrencyState.MaxArbitrageInputs();
 
     // reserve currency amounts converted to fractional
     CCurrencyValueMap reserveConverted;
@@ -4387,9 +4882,11 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
     bool isPreLaunch = newCurrencyState.IsPrelaunch();
     bool processingPreConverts = !isPreLaunch && !isLaunchComplete;
 
-    uint32_t chainTime = chainActive.ChainTimeAtOrBefore(height);
+    uint32_t chainTime = chainActive.ChainTimeAtOrBefore(std::max((int)height - 1, 0));
     bool isBridgeCleanupWindowOpen = IsBridgeCleanupWindowOpen(chainTime);
     bool isAfterBridgeCleanupWindowStarts = IsAfterBridgeCleanupWindowStarts(chainTime);
+    bool isAfterSecondBridgeCleanupWindowStarts = IsAfterSecondBridgeCleanupWindowStarts(chainTime);
+    std::set<uint160> nftTransferredThisImport;
 
     for (int i = 0; i <= exportObjects.size(); i++)
     {
@@ -4547,7 +5044,16 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                             if (onePreAlloc.first.IsNull())
                             {
                                 // if pre-alloc/pre-mine goes to NULL, send it to fee recipient who mines the final export
-                                dests = std::vector<CTxDestination>({TransferDestinationToDestination(curTransfer.destination)});
+                                CTxDestination exporterDest = TransferDestinationToDestination(curTransfer.destination);
+                                if (isAfterSecondBridgeCleanupWindowStarts &&
+                                    exporterDest.which() != COptCCParams::ADDRTYPE_ID &&
+                                    exporterDest.which() != COptCCParams::ADDRTYPE_PK &&
+                                    exporterDest.which() != COptCCParams::ADDRTYPE_PKH &&
+                                    !(importCurrencyDef.IsPBaaSChain() && exporterDest.which() == COptCCParams::ADDRTYPE_SH))
+                                {
+                                    exporterDest = CIdentityID(importCurrencyID);
+                                }
+                                dests = std::vector<CTxDestination>({exporterDest});
                             }
                             else
                             {
@@ -4586,14 +5092,17 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                 newCurrencyState.conversionFees = conversionFees.AsCurrencyVector(newCurrencyState.currencies);
                 newCurrencyState.primaryCurrencyFees = transferFees.valueMap.count(importCurrencyID) ? transferFees.valueMap[importCurrencyID] : 0;
                 newCurrencyState.primaryCurrencyConversionFees =
-                    conversionFees.valueMap.count(importCurrencyID) ? transferFees.valueMap[importCurrencyID] : 0;
+                    conversionFees.valueMap.count(importCurrencyID) ?
+                        (isAfterSecondBridgeCleanupWindowStarts ? conversionFees.valueMap[importCurrencyID] : transferFees.valueMap[importCurrencyID]) :
+                        0;
 
                 CCurrencyValueMap exporterReserveFees;
 
                 if (importCurrencyState.IsLaunchConfirmed() &&
                     isFractional &&
                     !(preLaunchPostFees && isPreLaunch) &&
-                    importCurrencyState.reserves[systemDestIdx])
+                    importCurrencyState.reserves[systemDestIdx] &&
+                    !(refundRetry && isAfterSecondBridgeCleanupWindowStarts))
                 {
                     // 1/2 of all conversion fees go directly into the fractional currency itself
                     liquidityFees = conversionFees / 2;
@@ -4618,60 +5127,49 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                             }
                             int curIdx = curIt->second;
 
-                            // printf("%s: *this 1: %s\n", __func__, ToUniValue().write(1,2).c_str());
-
-                            CAmount oneFeeValue = 0;
-                            reserveConverted.valueMap[oneFee.first] += oneFee.second;
-                            crossConversions[curIdx][systemDestIdx] += oneFee.second;
                             CAmount conversionPrice = importCurrencyState.IsLaunchCompleteMarker() ?
                                                         importCurrencyState.conversionPrice[curIdx] :
                                                         importCurrencyState.viaConversionPrice[curIdx];
-                            oneFeeValue = importCurrencyState.ReserveToNativeRaw(oneFee.second, conversionPrice);
+                            CAmount oneFeeValue = importCurrencyState.ReserveToNativeRaw(oneFee.second, conversionPrice);
+                            if (oneFeeValue != -1 && systemDestID != importCurrencyID)
+                            {
+                                // if fractional currency is not native, one more conversion to native
+                                oneFeeValue = CCurrencyState::NativeToReserveRaw(oneFeeValue, importCurrencyState.viaConversionPrice[systemDestIdx]);
+                            }
                             if (oneFeeValue == -1)
                             {
-                                printf("%s: Invalid fee amount for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-                                LogPrintf("%s: Invalid fee amount for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-                                return false;
+                                // out of range at these prices: the fee is paid in its own currency
+                                continue;
                             }
 
+                            reserveConverted.valueMap[oneFee.first] += oneFee.second;
+                            crossConversions[curIdx][systemDestIdx] += oneFee.second;
                             if (systemDestID == importCurrencyID)
                             {
                                 AddNativeOutConverted(oneFee.first, oneFeeValue);
                             }
                             else
                             {
-                                // if fractional currency is not native, one more conversion to native
-                                oneFeeValue =
-                                    CCurrencyState::NativeToReserveRaw(oneFeeValue, importCurrencyState.viaConversionPrice[systemDestIdx]);
-                                if (oneFeeValue == -1)
-                                {
-                                    printf("%s: Invalid fee conversion for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-                                    LogPrintf("%s: Invalid fee conversion for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-                                    return false;
-                                }
-
                                 newConvertedReservePool.valueMap[systemDestID] += oneFeeValue;
                                 AddReserveOutConverted(systemDestID, oneFeeValue);
                             }
 
                             feeConversions.push_back(std::make_pair(std::make_pair(oneFee.first, oneFee.second),
                                                                     std::make_pair(systemDestID, oneFeeValue)));
-                            // printf("%s: *this 2: %s\n", __func__, ToUniValue().write(1,2).c_str());
                         }
                         else if (oneFee.first == importCurrencyID)
                         {
                             // convert from fractional to system ID in the first, non-via stage, since this was
                             // already fractional to begin with
-                            fractionalConverted.valueMap[systemDestID] += oneFee.second;
-                            AddNativeOutConverted(oneFee.first, -oneFee.second);
 
                             CAmount convertedFractionalFee = CCurrencyState::NativeToReserveRaw(oneFee.second, importCurrencyState.conversionPrice[systemDestIdx]);
                             if (convertedFractionalFee == -1)
                             {
-                                printf("%s: Invalid converted fee for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-                                LogPrintf("%s: Invalid converted fee for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-                                return false;
+                                continue;
                             }
+
+                            fractionalConverted.valueMap[systemDestID] += oneFee.second;
+                            AddNativeOutConverted(oneFee.first, -oneFee.second);
 
                             newConvertedReservePool.valueMap[systemDestID] += convertedFractionalFee;
                             AddReserveOutConverted(systemDestID, convertedFractionalFee);
@@ -4863,8 +5361,6 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     exporterDest.which() == COptCCParams::ADDRTYPE_PKH ||
                     exporterDest.which() == COptCCParams::ADDRTYPE_ID)
                 {
-                    bool afterFixBoundary = IsAfterSecondBridgeCleanupWindowStarts(chainTime);
-
                     if (exporterDest2.which() != COptCCParams::ADDRTYPE_INVALID &&
                         exporterReward > systemDest.GetTransactionTransferFee())
                     {
@@ -4876,7 +5372,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                         if (halfExportReserves > CCurrencyValueMap())
                         {
                             CTokenOutput ro = CTokenOutput(halfExportReserves);
-                            if (afterFixBoundary)
+                            if (isAfterSecondBridgeCleanupWindowStarts)
                             {
                                 outScript = MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, std::vector<CTxDestination>({exporterDest2}), 1, &ro));
                             }
@@ -4893,7 +5389,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     if (exporterReserves > CCurrencyValueMap())
                     {
                         CTokenOutput ro = CTokenOutput(exporterReserves);
-                        if (afterFixBoundary)
+                        if (isAfterSecondBridgeCleanupWindowStarts)
                         {
                             outScript = MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, std::vector<CTxDestination>({exporterDest}), 1, &ro));
                         }
@@ -4947,6 +5443,12 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                 {
                     CAmount newReserveIn = curTransfer.FirstValue() - CReserveTransactionDescriptor::CalculateConversionFee(curTransfer.FirstValue());
 
+                    // the floor-inclusive fee decides whether the transfer can pay at all (below); after the window the cap and the
+                    // launch minimum see the fee that execution subtracts (CalculateConversionFeeNoMin at the conversion further down)
+                    CAmount executedReserveIn = isAfterSecondBridgeCleanupWindowStarts ?
+                                                    curTransfer.FirstValue() - CReserveTransactionDescriptor::CalculateConversionFeeNoMin(curTransfer.FirstValue()) :
+                                                    newReserveIn;
+
                     auto reserveIdx = currencyIndexMap.find(curTransfer.FirstCurrency());
                     if (reserveIdx == currencyIndexMap.end())
                     {
@@ -4956,6 +5458,11 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                             LogPrint("reservetransfers", "%s: invalid currency for preconversion to %s\n", __func__, importCurrencyDef.name.c_str());
                             return false;
                         }
+                        curTransfer = curTransfer.GetRefundTransfer(clearCrossSystem);
+                    }
+                    else if (isAfterSecondBridgeCleanupWindowStarts && newReserveIn <= 0)
+                    {
+                        LogPrint("defi", "%s: refunding pre-conversion that cannot cover its conversion fee: %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
                         curTransfer = curTransfer.GetRefundTransfer(clearCrossSystem);
                     }
                     else if (maxPreconvert.valueMap.size())
@@ -5004,7 +5511,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                             if (!curTransfer.IsRefund())
                             {
                                 // check if it exceeds pre-conversion maximums, and refund if so
-                                CAmount newTotalReserves = cumulativeReserveIn + newReserveIn +
+                                CAmount newTotalReserves = cumulativeReserveIn + executedReserveIn +
                                                                 (preConvertedReserves.valueMap.count(reserveIdx->first) ?
                                                                     preConvertedReserves.valueMap[reserveIdx->first] :
                                                                     0);
@@ -5021,7 +5528,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                         {
                             CCurrencyValueMap cumulativeReservesIn = CCurrencyValueMap(importCurrencyState.currencies, importCurrencyState.primaryCurrencyIn);
 
-                            CCurrencyValueMap newTotalReserves = cumulativeReservesIn + newReserveIn + preConvertedReserves;
+                            CCurrencyValueMap newTotalReserves = cumulativeReservesIn + executedReserveIn + preConvertedReserves;
 
                             if (newTotalReserves > CCurrencyValueMap(importCurrencyDef.currencies, importCurrencyDef.maxPreconvert))
                             {
@@ -5055,10 +5562,11 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     // if it's already in the correct currency, nothing to do, otherwise convert if we can
                     if (curTransfer.feeCurrencyID != nextDestSysID)
                     {
+                        auto nextDestIt = currencyIndexMap.find(nextDestSysID);
+                        auto feeCurIt = currencyIndexMap.find(curTransfer.feeCurrencyID);
                         if (!isFractional ||
-                            (!currencyIndexMap.count(nextDestSysID) &&
-                             !currencyIndexMap.count(curTransfer.feeCurrencyID) &&
-                             curTransfer.feeCurrencyID != importCurrencyID))
+                            nextDestIt == currencyIndexMap.end() ||
+                            (feeCurIt == currencyIndexMap.end() && curTransfer.feeCurrencyID != importCurrencyID))
                         {
                             printf("%s: next leg fee currency %s unavailable for conversion using %s\n", __func__, curNextDest.name.c_str(), importCurrencyDef.name.c_str());
                             LogPrintf("%s: next leg fee currency %s unavailable for conversion using %s\n", __func__, curNextDest.name.c_str(), importCurrencyDef.name.c_str());
@@ -5069,8 +5577,8 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                         // while we won't change the fee currency ID in the curTransfer, all pass through fees are assumed to be in
                         // the next leg's system currency by the time it is ready to produce an output
 
-                        int feeCurIdx = currencyIndexMap[curTransfer.feeCurrencyID];
-                        int nextDestIdx = currencyIndexMap[nextDestSysID];
+                        int feeCurIdx = (feeCurIt == currencyIndexMap.end()) ? -1 : feeCurIt->second;   // -1 only when the fee is the import currency, which never indexes it
+                        int nextDestIdx = nextDestIt->second;
 
                         // either fractional to reserve or reserve-to-reserve fee for the conversion
                         CAmount passThroughFee = CalculateConversionFeeNoMin(curTransfer.destination.fees);
@@ -5086,7 +5594,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                         if (curTransfer.feeCurrencyID == importCurrencyID)
                         {
                             finalReserveAmount =
-                                CCurrencyState::NativeToReserveRaw(curTransfer.destination.fees, importCurrencyState.conversionPrice[currencyIndexMap[nextDestSysID]]);
+                                CCurrencyState::NativeToReserveRaw(curTransfer.destination.fees, importCurrencyState.conversionPrice[nextDestIdx]);
                             if (finalReserveAmount == -1)
                             {
                                 printf("%s: Invalid total reserve and fees in amount for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
@@ -5148,7 +5656,14 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     {
                         if (curTransfer.feeCurrencyID == systemDestID)
                         {
-                            nativeOut = curTransfer.destination.fees;
+                            if (isAfterSecondBridgeCleanupWindowStarts)
+                            {
+                                nativeOut += curTransfer.destination.fees;
+                            }
+                            else
+                            {
+                                nativeOut = curTransfer.destination.fees;
+                            }
                         }
                         else
                         {
@@ -5245,7 +5760,8 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                                                               importCurrencyState.IsRefunding() ? importCurrencyDef.systemID : systemSourceID,
                                                               systemDestID,
                                                               newDepositCurrencies,
-                                                              newGatewayDeposits))
+                                                              newGatewayDeposits,
+                                                              !isAfterSecondBridgeCleanupWindowStarts))
                     {
                         printf("%s: invalid exports from system: %s\n", __func__, systemSource.name.c_str());
                         LogPrintf("%s: invalid exports from system: %s\n", __func__, systemSource.name.c_str());
@@ -5594,11 +6110,20 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
 
                 const CCurrencyDefinition &fractionalCurrency = toFractional ? currencyDest : sourceCurrency;
                 const CCurrencyDefinition &reserveCurrency = toFractional ? sourceCurrency : currencyDest;
-                int reserveIdx = currencyIndexMap[reserveCurrency.GetID()];
 
-                assert(fractionalCurrency.IsValid() &&
-                        reserveCurrency.IsValid() &&
-                        fractionalCurrency.currencies[reserveIdx] == reserveCurrency.GetID());
+                auto reserveIt = currencyIndexMap.find(reserveCurrency.GetID());
+
+                if (reserveIt == currencyIndexMap.end() ||
+                    !fractionalCurrency.IsValid() ||
+                    !reserveCurrency.IsValid() ||
+                    reserveIt->second >= fractionalCurrency.currencies.size() ||
+                    fractionalCurrency.currencies[reserveIt->second] != reserveCurrency.GetID())
+                {
+                    printf("%s: conversion currency %s is not a reserve of %s\n", __func__, reserveCurrency.name.c_str(), fractionalCurrency.name.c_str());
+                    LogPrintf("%s: conversion currency %s is not a reserve of %s\n", __func__, reserveCurrency.name.c_str(), fractionalCurrency.name.c_str());
+                    return false;
+                }
+                int reserveIdx = reserveIt->second;
 
                 // now, we know that we are converting from the source currency to the
                 // destination currency and also that one of them is a reserve of the other
@@ -5631,7 +6156,13 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     newCurrencyConverted = importCurrencyState.NativeToReserveRaw(valueOut, importCurrencyState.conversionPrice[reserveIdx]);
                 }
 
-                if (newCurrencyConverted == -1 && ConnectedChains.IsEnhancedUnderflowCheck(height))
+                // the via conversion of a reserve to reserve conversion must be in range as well, or the transfer refunds
+                bool viaOverflow = isAfterSecondBridgeCleanupWindowStarts &&
+                                        newCurrencyConverted > 0 &&
+                                        curTransfer.IsReserveToReserve() &&
+                                        CCurrencyState::NativeToReserveRaw(newCurrencyConverted, importCurrencyState.viaConversionPrice[currencyIndexMap[curTransfer.secondReserveID]], true, false) == -1;
+
+                if ((newCurrencyConverted == -1 || viaOverflow) && ConnectedChains.IsEnhancedUnderflowCheck(height))
                 {
                     printf("%s: Overflow in converted amount for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
                     LogPrintf("%s: Overflow in converted amount for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
@@ -5666,7 +6197,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                             // it is not involved in, it is tracked separately and applied after the first conversion
                             outputCurrencyID = curTransfer.secondReserveID;
                             int32_t outputCurrencyIdx = currencyIndexMap[outputCurrencyID];
-                            newCurrencyConverted = CCurrencyState::NativeToReserveRaw(newCurrencyConverted, importCurrencyState.viaConversionPrice[outputCurrencyIdx]);
+                            newCurrencyConverted = CCurrencyState::NativeToReserveRaw(newCurrencyConverted, importCurrencyState.viaConversionPrice[outputCurrencyIdx], true, !isAfterSecondBridgeCleanupWindowStarts);
                             if (newCurrencyConverted == -1)
                             {
                                 printf("%s: Overflow in converted amount for %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
@@ -5843,6 +6374,18 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     else
                     {
                         destCurID = curTransfer.FirstCurrency();
+                        if (isAfterSecondBridgeCleanupWindowStarts)
+                        {
+                            CCurrencyDefinition nftCheckDef = ConnectedChains.GetCachedCurrency(destCurID);
+                            if (!curTransfer.IsCurrencyExport() &&
+                                nftCheckDef.IsValid() &&
+                                nftCheckDef.IsNFTToken() &&
+                                (curTransfer.FirstValue() != 1 || !nftTransferredThisImport.insert(destCurID).second))
+                            {
+                                LogPrint("defi", "%s: absorbing excess NFT transfer %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
+                                continue;
+                            }
+                        }
                     }
                     AddReserveOutput(destCurID, curTransfer.FirstValue());
                     curTransfer.GetTxOut(systemSource,
@@ -5859,7 +6402,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
             if (newOut.nValue < 0)
             {
                 // if we get here, we have absorbed the entire transfer
-                LogPrintf("%s: skip creating output for import to %s\n", __func__, ConnectedChains.GetFriendlyCurrencyName(currencyDest.GetID()).c_str());
+                LogPrint("defi","%s: skip creating output for import to %s\n", __func__, ConnectedChains.GetFriendlyCurrencyName(currencyDest.GetID()).c_str());
             }
             else
             {
@@ -5868,12 +6411,15 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
         }
         else
         {
-            if (!curTransfer.destination.IsValid())
+            if (LogAcceptCategory("defi"))
             {
-                printf("%s: Invalid destination for reserve transfer\n", __func__);
+                if (!curTransfer.destination.IsValid())
+                {
+                    printf("%s: Invalid destination for reserve transfer\n", __func__);
+                }
+                printf("%s: Invalid reserve transfer on transfer %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
+                LogPrintf("%s: Invalid reserve transfer: %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
             }
-            printf("%s: Invalid reserve transfer on transfer %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
-            LogPrintf("%s: Invalid reserve transfer: %s\n", __func__, curTransfer.ToUniValue().write(1,2).c_str());
             return false;
         }
     }
@@ -5974,7 +6520,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
         // if we burn to change the weight, update weights
         if (burnedChangeWeight > 0)
         {
-            newCurrencyState.UpdateWithEmission(-burnedChangeWeight);
+            newCurrencyState.UpdateWithEmission(-burnedChangeWeight, 0, isAfterSecondBridgeCleanupWindowStarts);
         }
     }
 
@@ -6001,7 +6547,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
         // if we burned to change the weight, update weights
         if (burnedChangeWeight > 0)
         {
-            scratchCurrencyState.UpdateWithEmission(-burnedChangeWeight);
+            scratchCurrencyState.UpdateWithEmission(-burnedChangeWeight, 0, isAfterSecondBridgeCleanupWindowStarts);
         }
 
         if (isPreLaunch && preConvertedReserves > CCurrencyValueMap())
@@ -6049,21 +6595,40 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
         {
             CCurrencyState dummyCurState;
             CValidationState state;
-            std::vector<int64_t> newPrices =
+
+            // the liquidity fees this import leaves in the basket: reserve currencies are added to the reserves below, and the
+            // basket currency's share is already burned out of scratchCurrencyState's supply (primaryLiquidityFees above)
+            std::vector<CAmount> liquidityAtClear = (isAfterSecondBridgeCleanupWindowStarts &&
+                                                     isLaunchComplete) ?
+                                                        liquidityFees.AsCurrencyVector(importCurrencyState.currencies) :
+                                                        std::vector<CAmount>();
+
+            std::vector<int64_t> newPrices = isAfterSecondBridgeCleanupWindowStarts ?
+                scratchCurrencyState.ClearConversions(adjustedReserveConverted.AsCurrencyVector(importCurrencyState.currencies),
+                                                      fractionalConverted.AsCurrencyVector(importCurrencyState.currencies),
+                                                      dummyCurState,
+                                                      height,
+                                                      state,
+                                                      &crossConversions,
+                                                      &newCurrencyState.viaConversionPrice,
+                                                      isLaunchComplete ?
+                                                        &liquidityAtClear :
+                                                        nullptr,
+                                                      primaryLiquidityFees) :
                 scratchCurrencyState.ConvertAmounts(adjustedReserveConverted.AsCurrencyVector(importCurrencyState.currencies),
                                                     fractionalConverted.AsCurrencyVector(importCurrencyState.currencies),
                                                     dummyCurState,
-                                                    ConnectedChains.IsPromoteExchangeRate(height),
                                                     ConnectedChains.IsPBaaSRefundFixActive(height) || (IsVerusActive() && importCurrencyState.GetID() == ConnectedChains.KaijuCurrencyID() && height >= 3448609),
-                                                    ConnectedChains.IsEnhancedUnderflowCheck(height),
+                                                    height,
                                                     state,
                                                     &crossConversions,
                                                     &newCurrencyState.viaConversionPrice);
-            if (state.IsError() || !dummyCurState.IsValid())
+            if (state.IsError() || !dummyCurState.IsValid(isAfterSecondBridgeCleanupWindowStarts))
             {
                 if (isLaunchComplete)
                 {
                     // unless all conversions are already refunded, refund them all and try again
+                    bool notRefund = false;
                     std::vector<CReserveTransfer> refundedExports;
                     for (auto oneTransfer : exportObjects)
                     {
@@ -6073,33 +6638,40 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                         }
                         else
                         {
+                            notRefund = true;
                             refundedExports.push_back(oneTransfer.GetRefundTransfer());
                         }
                     }
-                    // reset vOutputs to what they were before processing and recurse once
-                    vOutputs = vOldOutputs;
-                    importedCurrency.valueMap.clear();
-                    gatewayDepositsIn.valueMap.clear();
-                    spentCurrencyOut.valueMap.clear();
-
-                    if (updatedPostLaunch)
+                    if (notRefund)
                     {
-                        *this = checkPointThis;
+                        LogPrintf("%s: conversions for %s failed (%s), refunding all %lu transfers\n", __func__,
+                                importCurrencyDef.name.c_str(), state.GetRejectReason().c_str(), exportObjects.size());
+
+                              // reset vOutputs to what they were before processing and recurse once
+                        vOutputs = vOldOutputs;
+                        importedCurrency.valueMap.clear();
+                        gatewayDepositsIn.valueMap.clear();
+                        spentCurrencyOut.valueMap.clear();
+
+                        if (updatedPostLaunch)
+                        {
+                            *this = checkPointThis;
+                        }
+                        return AddReserveTransferImportOutputs(systemSource,
+                                                            systemDest,
+                                                            importCurrencyDef,
+                                                            importCurrencyState,
+                                                            refundedExports,
+                                                            height,
+                                                            vOutputs,
+                                                            importedCurrency,
+                                                            gatewayDepositsIn,
+                                                            spentCurrencyOut,
+                                                            pNewCurrencyState,
+                                                            feeRecipient,
+                                                            blockNotarizer,
+                                                            entropy);
                     }
-                    return AddReserveTransferImportOutputs(systemSource,
-                                                        systemDest,
-                                                        importCurrencyDef,
-                                                        importCurrencyState,
-                                                        refundedExports,
-                                                        height,
-                                                        vOutputs,
-                                                        importedCurrency,
-                                                        gatewayDepositsIn,
-                                                        spentCurrencyOut,
-                                                        pNewCurrencyState,
-                                                        feeRecipient,
-                                                        blockNotarizer,
-                                                        entropy);
                 }
 
                 printf("%s: Invalid currency conversions for import to %s : %s\n", __func__, importCurrencyDef.name.c_str(), EncodeDestination(CIdentityID(importCurrencyDef.GetID())).c_str());
@@ -6125,7 +6697,7 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                     newCurrencyState.viaConversionPrice[viaIdx] = newPrices[viaIdx];
                 }
             }
-            if (!dummyCurState.IsValid())
+            if (!dummyCurState.IsValid(isAfterSecondBridgeCleanupWindowStarts))
             {
                 printf("%s: Invalid currency conversions for import to %s : %s\n", __func__, importCurrencyDef.name.c_str(), EncodeDestination(CIdentityID(importCurrencyDef.GetID())).c_str());
                 LogPrintf("%s: Invalid currency conversions for import to %s : %s\n", __func__, importCurrencyDef.name.c_str(), EncodeDestination(CIdentityID(importCurrencyDef.GetID())).c_str());
@@ -6215,7 +6787,22 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                 newCurrencyState.reserveIn[i] += cIT->second;
             }
         }
+
         newCurrencyState.supply = newCurrencyState.AddToSupply(netPrimaryOut - netPrimaryIn);
+
+        // on the launch-clear import of a fractional currency the preconverted units were issued out of the initial
+        // supply by the launch-clear notarization (its preConvertedOut, under skipPreSupplyAdd); whatever this import
+        // converts again at the launch price instead of recording as its own preconversion is counted twice, so take
+        // the difference back out and supply equals the units held
+        if (isAfterSecondBridgeCleanupWindowStarts &&
+            isFractional &&
+            newCurrencyState.IsLaunchClear() &&
+            !newCurrencyState.IsPrelaunch() &&
+            importCurrencyState.preConvertedOut > newCurrencyState.preConvertedOut)
+        {
+            newCurrencyState.supply = newCurrencyState.AddToSupply(-(importCurrencyState.preConvertedOut - newCurrencyState.preConvertedOut));
+        }
+
         if (ConnectedChains.CheckClearConvert(height))
         {
             newCurrencyState.primaryCurrencyOut -= netPrimaryIn;
@@ -6593,6 +7180,9 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                 recursiveCurrencyState.SetLaunchConfirmed(false);
             }
 
+            LogPrintf("%s: processing for %s prelaunch or launch import failed, refunding all %lu transfers\n", __func__,
+                    importCurrencyDef.name.c_str(), exportObjects.size());
+
             recursiveCurrencyState.SetRefunding(true);
 
             // reset vOutputs to what they were before processing and recurse once
@@ -6635,6 +7225,9 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
             }
             if (notRefund)
             {
+                LogPrintf("%s: processing for %s import failed, refunding all %lu transfers\n", __func__,
+                        importCurrencyDef.name.c_str(), exportObjects.size());
+
                 // reset vOutputs to what they were before processing and recurse once
                 vOutputs = vOldOutputs;
                 importedCurrency.valueMap.clear();
@@ -6658,7 +7251,9 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                                                        pNewCurrencyState,
                                                        feeRecipient,
                                                        blockNotarizer,
-                                                       entropy);
+                                                       entropy,
+                                                       false,
+                                                       true);
             }
         }
     }
@@ -6834,9 +7429,178 @@ std::vector<CAmount> CReserveTransactionDescriptor::ReserveConversionFeesVec(con
     return retVal;
 }
 
+CAmount CReserveTransactionDescriptor::CalculateDelayedFees(CAmount &nTotalIn, CCurrencyValueMap &totalReserveIn, uint32_t nHeight,
+                                                            std::set<CUTXORef> *pOrphanArbs,
+                                                            std::list<CTransaction> *pTxesToRemove,
+                                                            std::map<CUTXORef, uint256> *pArbImports) const
+{
+    CAmount delayedFee = 0;
+    if (IsValid())
+    {
+        nTotalIn += nativeIn;
+        totalReserveIn = ReserveInputMap();
+        assert(!totalReserveIn.valueMap.count(ASSETCHAINS_CHAINID));
+
+        if (IsReserveTransfer() || IsImport())
+        {
+            // a transfer in a transaction that defines its destination (a launch's contributions, a PBaaS child with its
+            // converter) resolves the destination from the transaction itself: the chain lookup is chain-only, and the
+            // template calls this with a removal list, so a miss here would evict the definition from the pool
+            std::map<uint160, CCurrencyDefinition> txDefs;
+            bool txDefsLoaded = false;
+            auto resolveCurrency = [&](const uint160 &currencyID) -> CCurrencyDefinition
+            {
+                CCurrencyDefinition def = ConnectedChains.GetCachedCurrency(currencyID);
+                if (!def.IsValid())
+                {
+                    if (!txDefsLoaded)
+                    {
+                        for (auto &oneDef : CCurrencyDefinition::GetCurrencyDefinitions(*ptx))
+                        {
+                            txDefs[oneDef.GetID()] = oneDef;
+                        }
+                        txDefsLoaded = true;
+                    }
+                    auto defIt = txDefs.find(currencyID);
+                    if (defIt != txDefs.end())
+                    {
+                        def = defIt->second;
+                    }
+                }
+                return def;
+            };
+
+            for (int j = 0; j < ptx->vout.size(); j++)
+            {
+                auto &oneOut = ptx->vout[j];
+                COptCCParams p;
+                uint160 oneIdID;
+                if (oneOut.scriptPubKey.IsPayToCryptoCondition(p) &&
+                    p.IsValid() &&
+                    p.version >= p.VERSION_V3 &&
+                    p.vData.size())
+                {
+                    if (p.evalCode == EVAL_CROSSCHAIN_IMPORT)
+                    {
+                        // make sure we spend all of our arbs via imports
+                        CCrossChainImport cci, sysCCI;
+                        CCrossChainExport ccx;
+                        int primaryImportOut;
+                        int32_t sysCCIOut, notarizationOut, evidenceOutStart, evidenceOutEnd;
+                        CPBaaSNotarization importNotarization;
+                        CCurrencyDefinition destSystem;
+                        std::vector<CReserveTransfer> reserveTransfers;
+                        std::vector<CTransaction> arbTxes;
+                        std::vector<CUTXORef> arbTxOuts;
+                        CValidationState state;
+                        if (pOrphanArbs &&
+                            (cci = CCrossChainImport(p.vData[0])).IsValid() &&
+                            !cci.IsSourceSystemImport() &&
+                            (reserveTransfers = cci.GetArbitrageTransfers(*ptx, state, nHeight, &arbTxes, &arbTxOuts)).size() &&
+                            state.IsValid())
+                        {
+                            for (auto &oneRef : arbTxOuts)
+                            {
+                                pOrphanArbs->erase(oneRef);
+                                if (pArbImports)
+                                {
+                                    (*pArbImports)[oneRef] = ptx->GetHash();
+                                }
+                            }
+                        }
+                    }
+                    else if (p.evalCode == EVAL_RESERVE_TRANSFER)
+                    {
+                        //if the destination currency is fractional, this considers the total fee that
+                        // will actually be realized on import as fee for prioritization
+
+                        // make sure we don't export the same identity or currency to the same destination more than once in any block
+                        // we cover the single block case here, and the protocol for each must reject anything relating to prior blocks
+                        CReserveTransfer rt;
+                        CCurrencyDefinition destSystem;
+                        if ((rt = CReserveTransfer(p.vData[0])).IsValid())
+                        {
+                            if (pOrphanArbs && rt.IsArbitrageOnly())
+                            {
+                                pOrphanArbs->insert(CUTXORef(ptx->GetHash(), j));
+                            }
+                            uint160 destCurrencyID = rt.GetImportCurrency();
+                            CCurrencyDefinition destCurrency = resolveCurrency(destCurrencyID);
+                            CCurrencyDefinition destSystem = resolveCurrency(destCurrency.SystemOrGatewayID());
+                            CCurrencyDefinition secondLegSystem;
+
+                            if (!destCurrency.IsValid() || !destSystem.IsValid())
+                            {
+                                if (LogAcceptCategory("crosschainexports"))
+                                {
+                                    UniValue jsonTx(UniValue::VOBJ);
+                                    TxToUniv(*ptx, uint256(), jsonTx);
+                                    printf("%s: invalid or inaccessible destination currency/system in reserve transfer in output %d on tx: %s\n", __func__, j, jsonTx.write(1,2).c_str());
+                                    LogPrintf("%s: invalid or inaccessible destination currency/system in reserve transfer in output %d on tx: %s\n", __func__, j, jsonTx.write(1,2).c_str());
+                                }
+                                if (pTxesToRemove)
+                                {
+                                    pTxesToRemove->push_back(*ptx);
+                                }
+                                continue;
+                            }
+
+                            // determine second system dest if there is any, and enforce limits to that system as well
+                            if (rt.destination.HasGatewayLeg() && rt.destination.gatewayID != destSystem.GetID())
+                            {
+                                secondLegSystem = resolveCurrency(rt.destination.gatewayID);
+                                if (!secondLegSystem.IsValid())
+                                {
+                                    if (LogAcceptCategory("crosschainexports"))
+                                    {
+                                        UniValue jsonTx(UniValue::VOBJ);
+                                        TxToUniv(*ptx, uint256(), jsonTx);
+                                        printf("%s: invalid or inaccessible second leg destination system in reserve transfer in output %d on tx: %s\n", __func__, j, jsonTx.write(1,2).c_str());
+                                        LogPrintf("%s: invalid or inaccessible second leg destination system in reserve transfer in output %d on tx: %s\n", __func__, j, jsonTx.write(1,2).c_str());
+                                    }
+                                    if (pTxesToRemove)
+                                    {
+                                        pTxesToRemove->push_back(*ptx);
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            // if this is a conversion, estimate delayed converted fees
+                            if (destCurrency.IsFractional() &&
+                                rt.IsConversion() &&
+                                !rt.IsPreConversion() &&
+                                nHeight > destCurrency.startBlock)
+                            {
+                                CCurrencyValueMap delayedFees = rt.CalculateFee();
+                                if (delayedFees.valueMap.count(ASSETCHAINS_CHAINID))
+                                {
+                                    delayedFee += delayedFees.valueMap[ASSETCHAINS_CHAINID];
+                                    delayedFees.valueMap.erase(ASSETCHAINS_CHAINID);
+                                }
+                                if (delayedFees.valueMap.size())
+                                {
+                                    CCoinbaseCurrencyState pricingState = ConnectedChains.GetCurrencyState(destCurrency, nHeight);
+                                    for (auto &oneCurFee : delayedFees.valueMap)
+                                    {
+                                        delayedFee += pricingState.ReserveToNativeRaw(
+                                                            oneCurFee.second,
+                                                            pricingState.TargetConversionPrice(oneCurFee.first, ASSETCHAINS_CHAINID));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return delayedFee;
+}
+
 // this should be done no more than once to prepare a currency state to be updated to the next state
 // emission occurs for a block before any conversion or exchange and that impact on the currency state is calculated
-CCoinbaseCurrencyState &CCoinbaseCurrencyState::UpdateWithEmission(CAmount toEmit, int32_t excessRatio)
+CCoinbaseCurrencyState &CCoinbaseCurrencyState::UpdateWithEmission(CAmount toEmit, int32_t excessRatio, bool signedWeightDelta)
 {
     emitted = 0;
 
@@ -6895,7 +7659,12 @@ CCoinbaseCurrencyState &CCoinbaseCurrencyState::UpdateWithEmission(CAmount toEmi
         // weights, according to their current relative weight. because this also can be a source of rounding error, we will
         // distribute any modulus excess deterministically pseudorandomly among the currencies
         std::vector<CAmount> extraWeight(currencies.size());
-        arith_uint256 bigRatioDelta(InitialRatio - newRatio);
+        // the delta is signed: an emission lowers the ratio (positive), a burn raises it (negative). The unsigned form
+        // wrapped every weight on a burn; the signed form is used only when the caller enables it, which the
+        // burn-change-weight import does after the second window. ApplyCarveouts keeps the unsigned form: its delta is positive.
+        int64_t ratioDelta = InitialRatio - newRatio;
+        bool negativeDelta = signedWeightDelta && ratioDelta < 0;
+        arith_uint256 bigRatioDelta(negativeDelta ? -ratioDelta : ratioDelta);
 
         // adjust the ratio adjustment if we have a non-zero excessRatio
         if (excessRatio > 0)
@@ -6918,8 +7687,8 @@ CCoinbaseCurrencyState &CCoinbaseCurrencyState::UpdateWithEmission(CAmount toEmi
         for (auto &weight : weights)
         {
             CAmount weightDelta = (bigRatioDelta * arith_uint256(weight) / bigSatoshi).GetLow64();
-            weight -= weightDelta;
-            totalUpdates += weightDelta;
+            weight += negativeDelta ? weightDelta : -weightDelta;
+            totalUpdates += negativeDelta ? -weightDelta : weightDelta;
         }
 
         CAmount updateExtra = (InitialRatio - newRatio) - totalUpdates;
@@ -6927,8 +7696,10 @@ CCoinbaseCurrencyState &CCoinbaseCurrencyState::UpdateWithEmission(CAmount toEmi
         // if we have any extra, distribute it evenly and any mod, both deterministically and pseudorandomly
         if (updateExtra)
         {
-            CAmount forAll = updateExtra / currencies.size();
-            CAmount forSome = updateExtra % currencies.size();
+            bool negativeExtra = signedWeightDelta && updateExtra < 0;
+            CAmount extraMagnitude = negativeExtra ? -updateExtra : updateExtra;
+            CAmount forAll = extraMagnitude / currencies.size();
+            CAmount forSome = extraMagnitude % currencies.size();
 
             // get deterministic seed for linear congruential pseudorandom number for shuffle
             uint32_t seed = (uint32_t)((uint64_t)(supply + forAll + forSome)) & 0xffffffff;
@@ -6948,7 +7719,7 @@ CCoinbaseCurrencyState &CCoinbaseCurrencyState::UpdateWithEmission(CAmount toEmi
             pbaas_shuffle(extraWeight.begin(), extraWeight.end(), prandom);
             for (int i = 0; i < weights.size(); i++)
             {
-                weights[i] -= extraWeight[i];
+                weights[i] -= negativeExtra ? -extraWeight[i] : extraWeight[i];
             }
         }
 
@@ -7897,7 +8668,7 @@ int64_t CCostBasisTracker::GetConversionCostBasisNative(const CPBaaSNotarization
 bool ValidateFeePool(struct CCcontract_info *cp, Eval* eval, const CTransaction &tx, uint32_t nIn, bool fulfilled)
 {
     // fee pool output is unspendable
-    return false;
+    return eval->Invalid("fee pool outputs are unspendable");
 }
 
 bool IsFeePoolInput(const CScript &scriptSig)
@@ -7914,6 +8685,7 @@ bool PrecheckFeePool(const CTransaction &tx, int32_t outNum, CValidationState &s
         p.evalCode == EVAL_FEE_POOL &&
         p.vData.size() &&
         (fp = CFeePool(p.vData[0])).IsValid() &&
+        !fp.reserveValues.HasNegative() &&
         p.IsEvalPKOut() &&
         ::AsVector(fp) == p.vData[0])
     {
@@ -8035,11 +8807,10 @@ CAmount GetMinRelayFeeByOutputs(const CReserveTransactionDescriptor &txDesc, con
             if (extraSize || isStorageTx)
             {
                 COptCCParams evP;
-                if ((isStorageTx &&
-                     ((extraSize && isOpRet) ||
+                if (((extraSize && isOpRet) ||
                       (oneOut.scriptPubKey.IsPayToCryptoCondition(evP) &&
                        evP.IsValid() &&
-                       evP.evalCode == EVAL_NOTARY_EVIDENCE))))
+                       evP.evalCode == EVAL_NOTARY_EVIDENCE)))
                 {
                     extraStorageSpace += (int64_t)oneOut.scriptPubKey.size();
                 }

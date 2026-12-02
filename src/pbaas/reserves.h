@@ -23,10 +23,6 @@
 #include "lrucache.h"
 #include "prevector.h"
 
-#ifndef SATOSHIDEN
-#define SATOSHIDEN ((uint64_t)100000000L)
-#endif
-
 using boost::multiprecision::cpp_dec_float_50;
 class CCoinsViewCache;
 class CInputDescriptor;
@@ -141,7 +137,7 @@ public:
     CTokenOutput(uint32_t ver=VERSION_CURRENT) : nVersion(ver) {}
 
     CTokenOutput(const uint160 &curID, CAmount value) : nVersion(VERSION_CURRENT), reserveValues(std::vector<uint160>({curID}), std::vector<int64_t>({value})) {}
-    CTokenOutput(CCurrencyValueMap values) : nVersion(VERSION_CURRENT), reserveValues(values) {}
+    CTokenOutput(const CCurrencyValueMap &values) : nVersion(VERSION_CURRENT), reserveValues(values) {}
 
     ADD_SERIALIZE_METHODS;
 
@@ -213,7 +209,18 @@ public:
     bool IsValid() const
     {
         // we don't support op returns, value must be in native or reserve
-        return nVersion >= VERSION_FIRSTVALID && nVersion <= VERSION_LASTVALID;
+        if (!(nVersion >= VERSION_FIRSTVALID && nVersion <= VERSION_LASTVALID))
+        {
+            return false;
+        }
+        for (auto &oneCur : reserveValues.valueMap)
+        {
+            if (oneCur.first.IsNull() || !MoneyRange(oneCur.second))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -242,6 +249,7 @@ public:
         IDENTITY_EXPORT = 0x1000,           // this exports a full identity when the next cross-chain leg is processed
         CURRENCY_EXPORT = 0x2000,           // this exports a currency definition
         ARBITRAGE_ONLY = 0x4000,            // in PBaaS V1, one additional reserve transfer from the local system may be added by the importer
+        RESERVED_FLAG_BITS = 0xffff8000     // every bit above ARBITRAGE_ONLY
     };
 
     enum EConstants
@@ -380,8 +388,27 @@ public:
             return false;
         }
 
+        // every amount this transfer carries is a valid money amount on its own, and so is their sum in the fee currency,
+        // so TotalCurrencyOut() and TotalTransferFee() cannot wrap and every consumer sees the funded value component by component.
+        // sums are tested without being formed, since two in-range values can overflow int64_t
+        if (!MoneyRange(nFees) || !MoneyRange(destination.fees) || destination.fees > (MAX_SUPPLY - nFees))
+        {
+            return false;
+        }
+
+        CAmount totalFees = nFees + destination.fees;
+
+        for (auto &oneCur : reserveValues.valueMap)
+        {
+            if (oneCur.first == feeCurrencyID && oneCur.second > (MAX_SUPPLY - totalFees))
+            {
+                return false;
+            }
+        }
+
         bool isCrossSystemIDNull = destSystemID.IsNull();
         return CTokenOutput::IsValid() &&
+                (flags & VALID) &&
                 reserveValues.valueMap.size() == 1 &&
                 destination.IsValid() &&
                 ((IsCrossSystem() &&  !isCrossSystemIDNull) || (!IsCrossSystem() &&  isCrossSystemIDNull));
@@ -797,7 +824,25 @@ public:
 
     bool IsValid() const
     {
-        return nVersion > VERSION_INVALID && nVersion <= VERSION_LAST && !sourceSystemID.IsNull();
+        if (nVersion > VERSION_INVALID && nVersion <= VERSION_LAST && !sourceSystemID.IsNull())
+        {
+            for (auto &oneCur : totalReserveOutMap.valueMap)
+            {
+                if (!MoneyRange(oneCur.second))
+                {
+                    return false;
+                }
+            }
+            for (auto &oneCur : importValue.valueMap)
+            {
+                if (!MoneyRange(oneCur.second))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     bool IsSameChain() const
@@ -1007,13 +1052,10 @@ public:
     enum {
         MIN_BLOCKS = 10,
         MIN_INPUTS = 10,
-        MAX_FEE_INPUTS = 50                         // when we reach 50 or more inputs, we get maximum fees as an exporter
-    };
-
-    enum
-    {
-        MIN_FEES_BEFORE_FEEPOOL = 20000,            // MAX(MIN(this, max avail), RATIO_OF_EXPORT_FEE of export fees) is sent to exporter
+        MAX_FEE_INPUTS = 50,                    // when we reach 50 or more inputs, we get maximum fees as an exporter
+        MIN_FEES_BEFORE_FEEPOOL = 20000,        // MAX(MIN(this, max avail), RATIO_OF_EXPORT_FEE of export fees) is sent to exporter
         RATIO_OF_EXPORT_FEE = 10000000,
+        MAX_PENDING_EXPORTS_PER_PASS = 10
     };
 
     enum EVersions
@@ -1156,15 +1198,51 @@ public:
 
     bool IsValid() const
     {
-        return nVersion >= VERSION_FIRST &&
-               nVersion <= VERSION_LAST &&
-               !sourceSystemID.IsNull() &&
-               (IsSupplemental() ||
-               (!destSystemID.IsNull() &&
-                firstInput >= -1 &&
-                numInputs >= 0 &&
-                numInputs <= (CCurrencyDefinition::MAX_TRANSFER_EXPORTS_PER_BLOCK << 2) &&
-                !destCurrencyID.IsNull()));
+        if (nVersion >= VERSION_FIRST &&
+            nVersion <= VERSION_LAST &&
+            !sourceSystemID.IsNull() &&
+            (IsSupplemental() ||
+             (!destSystemID.IsNull() &&
+              firstInput >= -1 &&
+              numInputs >= 0 &&
+              numInputs <= (CCurrencyDefinition::MAX_TRANSFER_EXPORTS_PER_BLOCK << 2) &&
+              !destCurrencyID.IsNull())))
+        {
+            if (!IsSupplemental())
+            {
+                for (auto &oneCur : totalBurned.valueMap)
+                {
+                    if (!MoneyRange(oneCur.second))
+                    {
+                        return false;
+                    }
+                }
+                for (auto &oneCur : totalAmounts.valueMap)
+                {
+                    if (!MoneyRange(oneCur.second))
+                    {
+                        return false;
+                    }
+                }
+                for (auto &oneCur : totalFees.valueMap)
+                {
+                    if (!MoneyRange(oneCur.second))
+                    {
+                        return false;
+                    }
+                }
+            }
+            // a cross-system export carries its transfers; each must be a valid transfer on its own
+            for (auto &oneRt : reserveTransfers)
+            {
+                if (!oneRt.IsValid())
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     static CCurrencyValueMap CalculateExportFee(const CCurrencyValueMap &fees, int numIn);
@@ -1272,7 +1350,8 @@ public:
                        CPBaaSNotarization &exportNotarization,
                        std::vector<CReserveTransfer> &reserveTransfers,
                        CValidationState &state,
-                       CCurrencyDefinition::EProofProtocol hashType=CCurrencyDefinition::EProofProtocol::PROOF_PBAASMMR) const;
+                       CCurrencyDefinition::EProofProtocol hashType=CCurrencyDefinition::EProofProtocol::PROOF_PBAASMMR,
+                       int maxParentLoads=0) const;
 
     bool GetExportInfo(const CTransaction &exportTx,
                        int numExportOut,
@@ -1332,7 +1411,9 @@ public:
         MAX_RESERVE_RATIO = 100000000,      // we will not start a chain with greater than 100% reserve ratio
         SHUTDOWN_RESERVE_RATIO = 500000,    // if we hit this reserve ratio in any currency, initiate chain shutdown
         CONVERSION_TX_SIZE_MIN = 1024,      // minimum size accounted for in a conversion transaction
-        MAX_RESERVE_CURRENCIES = 10,        // maximum number of reserve currencies that can underly a fractional reserve
+        MAX_RESERVE_CURRENCIES = 20,        // maximum number of reserve currencies that can underly a fractional reserve
+        MAX_ARBITRAGE_INPUTS = 10,          // maximum arbitrage inputs for fractional currencies
+        MAX_IMPORT_INPUTS_BEFORE_ARBITRAGE = 2, // prior import + prior source system import, see CreateLatestImports
         MIN_CONVERTER_RESERVE_TO_INDEX = 1000, // must have at least this much in native reserves to be indexed as a converter
         MIN_CONVERTER_RATIO_TO_INDEX = 10000000 // must have at least 10% reserve ratio of native as well
     };
@@ -1381,7 +1462,12 @@ public:
 
     CCurrencyState(const std::vector<unsigned char> &asVector)
     {
-        FromVector(asVector, *this);
+        bool success = false;
+        ::FromVector(asVector, *this, &success);
+        if (!success)
+        {
+            version = VERSION_INVALID;
+        }
     }
 
     CCurrencyState(const UniValue &uni);
@@ -1453,26 +1539,38 @@ public:
     std::vector<CAmount> ConvertAmounts(const std::vector<CAmount> &inputReserve,       // reserves to convert to fractional
                                         const std::vector<CAmount> &inputFractional,    // fractional to convert to each reserve
                                         CCurrencyState &newState,
-                                        bool promoteExchangeRate,                       // true to compensate for library issue & false to remain compatible with on-chain data
                                         bool layerFixActive,                            // true to enable layer calc fix
-                                        bool enhancedUnderflowCheck,                    // true to enable layer calc fix
+                                        uint32_t height,
                                         CValidationState &validationState,
                                         const std::vector<std::vector<CAmount>> *pCrossConversions=nullptr,
                                         std::vector<CAmount> *pViaPrices=nullptr) const;
 
-    CAmount ReserveToNative(CAmount reserveAmount, int32_t reserveIndex, bool promoteExchangeRate=true) const;
+    // one clearing price per reserve for every conversion in an import: the fixed point at which each reserve's net flow and
+    // the units it creates or burns sit exactly on the curve. same signature and conventions as ConvertAmounts; via legs clear
+    // at the same prices, so pViaPrices receives the same vector
+    std::vector<CAmount> ClearConversions(const std::vector<CAmount> &inputReserve,
+                                          const std::vector<CAmount> &inputFractional,
+                                          CCurrencyState &newState,
+                                          uint32_t height,
+                                          CValidationState &validationState,
+                                          const std::vector<std::vector<CAmount>> *pCrossConversions=nullptr,
+                                          std::vector<CAmount> *pViaPrices=nullptr,
+                                          const std::vector<CAmount> *pLiquidityFees=nullptr,
+                                          CAmount burnedLiquidityUnits=0) const;
+
+    CAmount ReserveToNative(CAmount reserveAmount, int32_t reserveIndex, bool promoteExchangeRate=true, bool legacyOverflowWrap=false) const;
     CAmount ReserveToNative(const CCurrencyValueMap &reserveAmounts) const;
 
     static CAmount ReserveToNativeRaw(CAmount reserveAmount, const cpp_dec_float_50 &exchangeRate);
-    static CAmount ReserveToNativeRaw(CAmount reserveAmount, CAmount exchangeRate, bool promoteExchangeRate=true);
+    static CAmount ReserveToNativeRaw(CAmount reserveAmount, CAmount exchangeRate, bool promoteExchangeRate=true, bool legacyOverflowWrap=false);
     static CAmount ReserveToNativeRaw(const CCurrencyValueMap &reserveAmounts, const std::vector<uint160> &currencies, const std::vector<CAmount> &exchangeRates);
     static CAmount ReserveToNativeRaw(const CCurrencyValueMap &reserveAmounts, const std::vector<uint160> &currencies, const std::vector<cpp_dec_float_50> &exchangeRates);
     CAmount ReserveToNativeRaw(const CCurrencyValueMap &reserveAmounts, const std::vector<CAmount> &exchangeRates) const;
 
     const CCurrencyValueMap &NativeToReserve(std::vector<CAmount> nativeAmount, int32_t reserveIndex=0) const;
-    CAmount NativeToReserve(CAmount nativeAmount, int32_t reserveIndex=0, bool promoteExchangeRate=true) const;
+    CAmount NativeToReserve(CAmount nativeAmount, int32_t reserveIndex=0, bool promoteExchangeRate=true, bool legacyOverflowWrap=false) const;
     static CAmount NativeToReserveRaw(CAmount nativeAmount, const cpp_dec_float_50 &exchangeRate);
-    static CAmount NativeToReserveRaw(CAmount nativeAmount, CAmount exchangeRate, bool promoteExchangeRate=true);
+    static CAmount NativeToReserveRaw(CAmount nativeAmount, CAmount exchangeRate, bool promoteExchangeRate=true, bool legacyOverflowWrap=false);
     static CAmount NativeGasToReserveRaw(CAmount nativeAmount, CAmount exchangeRate, bool promoteExchangeRate=true);
     CCurrencyValueMap NativeToReserveRaw(const std::vector<CAmount> &, const std::vector<CAmount> &exchangeRates) const;
     CCurrencyValueMap NativeToReserveRaw(const std::vector<CAmount> &, const std::vector<cpp_dec_float_50> &exchangeRates) const;
@@ -1483,19 +1581,45 @@ public:
 
     uint160 GetID() const { return currencyID; }
 
-    bool IsValid() const
+    bool IsValid(bool checkRanges=true) const
     {
-        return version >= VERSION_FIRST &&
-               version <= VERSION_LAST &&
-               (flags & FLAG_MASK) == flags &&
-               weights.size() == currencies.size() &&
-               reserves.size() == currencies.size() &&
-               !currencyID.IsNull();
+        if (!(version >= VERSION_FIRST &&
+              version <= VERSION_LAST &&
+              (flags & FLAG_MASK) == flags &&
+              weights.size() == currencies.size() &&
+              reserves.size() == currencies.size() &&
+              GetReserveMap().size() == currencies.size() &&
+              !currencyID.IsNull()))
+        {
+            return false;
+        }
+        // no amount the state machine produces is negative and every weight is a ratio; emitted is excluded,
+        // a burn-change-weight import records it negative (UpdateWithEmission(-burnedChangeWeight))
+        if (checkRanges)
+        {
+            if (supply < 0 || initialSupply < 0)
+            {
+                return false;
+            }
+            for (int i = 0; i < currencies.size(); i++)
+            {
+                if (reserves[i] < 0 || weights[i] < 0 || weights[i] > SATOSHIDEN)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     bool IsFractional() const
     {
         return flags & FLAG_FRACTIONAL;
+    }
+
+    int32_t MaxArbitrageInputs() const
+    {
+        return IsFractional() && IsLaunchCompleteMarker() ? MAX_ARBITRAGE_INPUTS : 0;
     }
 
     bool IsRefunding() const
@@ -1658,7 +1782,12 @@ public:
 
     CCoinbaseCurrencyState(const std::vector<unsigned char> asVector)
     {
-        ::FromVector(asVector, *this);
+        bool success = false;
+        ::FromVector(asVector, *this, &success);
+        if (!success)
+        {
+            version = VERSION_INVALID;
+        }
     }
 
     CCoinbaseCurrencyState(const CTransaction &tx, int *pOutIdx=NULL);
@@ -1693,18 +1822,36 @@ public:
 
     bool IsValid() const
     {
-        return CCurrencyState::IsValid() &&
-               reserveIn.size() == currencies.size() &&
-               primaryCurrencyIn.size() == currencies.size() &&
-               reserveOut.size() == currencies.size() &&
-               conversionPrice.size() == currencies.size() &&
-               viaConversionPrice.size() == currencies.size() &&
-               fees.size() == currencies.size() &&
-               conversionFees.size() == currencies.size() &&
-               priorWeights.size() == currencies.size();
+        if (!(CCurrencyState::IsValid() &&
+              reserveIn.size() == currencies.size() &&
+              primaryCurrencyIn.size() == currencies.size() &&
+              reserveOut.size() == currencies.size() &&
+              conversionPrice.size() == currencies.size() &&
+              viaConversionPrice.size() == currencies.size() &&
+              fees.size() == currencies.size() &&
+              conversionFees.size() == currencies.size() &&
+              priorWeights.size() == currencies.size()))
+        {
+            return false;
+        }
+        // primaryCurrencyOut is not checked: net burns take it below zero (reserves.cpp:6338, :6586)
+        if (preConvertedOut < 0 || primaryCurrencyFees < 0 || primaryCurrencyConversionFees < 0)
+        {
+            return false;
+        }
+        for (int i = 0; i < currencies.size(); i++)
+        {
+            if (reserveIn[i] < 0 ||
+                conversionPrice[i] < 0 || viaConversionPrice[i] < 0 || fees[i] < 0 || conversionFees[i] < 0 ||
+                priorWeights[i] < 0 || priorWeights[i] > SATOSHIDEN)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
-    CCoinbaseCurrencyState &UpdateWithEmission(CAmount toEmit, int32_t excessRatio=0);
+    CCoinbaseCurrencyState &UpdateWithEmission(CAmount toEmit, int32_t excessRatio=0, bool signedWeightDelta=false);
     CCoinbaseCurrencyState &ApplyCarveouts(int32_t carveOut);
 
     void ClearForNextBlock()
@@ -1911,11 +2058,16 @@ public:
     bool IsStorage() const { return IsEvidenceOrStorage() && !(IsImport() || IsNotaryPrioritized()); }
     bool IsIdentityDefinition() const { return flags & IS_IDENTITY_DEFINITION; }
     bool IsHighFee() const { return flags & IS_HIGH_FEE; }
+    bool IsProtocolTransaction() const { return IsValid() && (IsImport() || IsExport() || IsNotaryPrioritized()); }
 
     static CAmount CalculateConversionFee(CAmount inputAmount);
     static CAmount CalculateConversionFeeNoMin(CAmount inputAmount);
     static CAmount CalculateAdditionalConversionFee(CAmount inputAmount);
     static CAmount CalculateAdditionalConversionFeeNoMin(CAmount inputAmount);
+    CAmount CalculateDelayedFees(CAmount &nTotalIn, CCurrencyValueMap &totalReserveIn, uint32_t nHeight,
+                                std::set<CUTXORef> *pOrphanArbs=nullptr,
+                                std::list<CTransaction> *pTxesToRemove=nullptr,
+                                std::map<CUTXORef, uint256> *pArbImports=nullptr) const;   // arb transfer out -> import txid
 
     CAmount TotalNativeOutConverted() const
     {
@@ -1968,7 +2120,8 @@ public:
                                          const CTransferDestination &feeRecipient=CTransferDestination(),
                                          const CTransferDestination &blockNotarizer=CTransferDestination(),
                                          const uint256 &entropy=uint256(),
-                                         bool finalValidityCheck=false);
+                                         bool finalValidityCheck=false,
+                                         bool refundRetry=false);
 };
 
 // FIFO cost basis tracker, could be changed to have FIFO, LIFO, etc.

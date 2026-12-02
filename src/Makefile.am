@@ -34,7 +34,7 @@ endif
 BITCOIN_CONFIG_INCLUDES=-I$(builddir)/config
 BITCOIN_INCLUDES=-I$(builddir) -I$(builddir)/obj $(BDB_CPPFLAGS) $(BOOST_CPPFLAGS) $(LEVELDB_CPPFLAGS) $(CRYPTO_CFLAGS) $(SSL_CFLAGS)
 
-BITCOIN_INCLUDES += -I$(srcdir)/secp256k1/include
+BITCOIN_INCLUDES += -I$(srcdir)/secp256k1/include -DSECP256K1_STATIC
 BITCOIN_INCLUDES += -I$(srcdir)/cryptoconditions/include
 BITCOIN_INCLUDES += -I$(srcdir)/cryptoconditions/src/include/falcon
 BITCOIN_INCLUDES += -I$(srcdir)/cryptoconditions/src
@@ -191,6 +191,7 @@ BITCOIN_CORE_H = \
   netbase.h \
   noui.h \
   pbaas/crosschainrpc.h \
+  pbaas/clearing_fp.h \
   pbaas/vdxf.h \
   pbaas/identity.h \
   pbaas/notarization.h \
@@ -414,8 +415,8 @@ endif
 
 # Verus hash specific library - optimized
 crypto_libverus_crypto_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
-crypto_libverus_crypto_a_CFLAGS = -funroll-loops -fomit-frame-pointer $(PIC_FLAGS) $(SSE2NEON_CFLAGS) $(VERUS_ISA_CFLAGS)
-crypto_libverus_crypto_a_CXXFLAGS = -funroll-loops -fomit-frame-pointer $(PIC_FLAGS) $(AM_CXXFLAGS) $(SSE2NEON_CXXFLAGS) $(VERUS_ISA_CXXFLAGS)
+crypto_libverus_crypto_a_CFLAGS = -funroll-loops -fomit-frame-pointer -fno-strict-aliasing $(PIC_FLAGS) $(SSE2NEON_CFLAGS) $(VERUS_ISA_CFLAGS)
+crypto_libverus_crypto_a_CXXFLAGS = -funroll-loops -fomit-frame-pointer -fno-strict-aliasing $(PIC_FLAGS) $(AM_CXXFLAGS) $(SSE2NEON_CXXFLAGS) $(VERUS_ISA_CXXFLAGS)
 
 crypto_libverus_crypto_a_SOURCES = \
   crypto/haraka.h \
@@ -425,8 +426,8 @@ crypto_libverus_crypto_a_SOURCES = \
 
 # Verus hash specific library - portable
 crypto_libverus_portable_crypto_a_CPPFLAGS = $(AM_CPPFLAGS) $(BITCOIN_INCLUDES)
-crypto_libverus_portable_crypto_a_CFLAGS = -funroll-loops -fomit-frame-pointer $(PIC_FLAGS) $(SSE2NEON_CFLAGS)
-crypto_libverus_portable_crypto_a_CXXFLAGS = -funroll-loops -fomit-frame-pointer $(PIC_FLAGS) $(AM_CXXFLAGS) $(SSE2NEON_CXXFLAGS)
+crypto_libverus_portable_crypto_a_CFLAGS = -funroll-loops -fomit-frame-pointer -fno-strict-aliasing $(PIC_FLAGS) $(SSE2NEON_CFLAGS)
+crypto_libverus_portable_crypto_a_CXXFLAGS = -funroll-loops -fomit-frame-pointer -fno-strict-aliasing $(PIC_FLAGS) $(AM_CXXFLAGS) $(SSE2NEON_CXXFLAGS)
 
 crypto_libverus_portable_crypto_a_SOURCES = \
   crypto/haraka_portable.h \
@@ -697,7 +698,7 @@ endif
 
 libzcashconsensus_la_LDFLAGS = $(AM_LDFLAGS) -no-undefined $(RELDFLAGS)
 libzcashconsensus_la_LIBADD = $(LIBSECP256K1)
-libzcashconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include -I$(srcdir)/cryptoconditions/include -DBUILD_BITCOIN_INTERNAL -w
+libzcashconsensus_la_CPPFLAGS = $(AM_CPPFLAGS) -I$(builddir)/obj -I$(srcdir)/secp256k1/include -DSECP256K1_STATIC -I$(srcdir)/cryptoconditions/include -DBUILD_BITCOIN_INTERNAL -w
 libzcashconsensus_la_CXXFLAGS = $(AM_CXXFLAGS) $(PIE_FLAGS)
 
 endif

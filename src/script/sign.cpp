@@ -398,9 +398,15 @@ static bool SignStepCC(const BaseSignatureCreator& creator, const CScript& scrip
                                 id = identity;
                             }
 
-                            if ((!id.IsValid() && !(id = LookupIdentity(creator, CIdentityID(destId))).IsValid()) ||
+                            uint32_t signHeight = creator.Checker().SpendHeight();
+                            if (!id.IsValid())
+                            {
+                                id = LookupIdentity(creator, CIdentityID(destId));
+                            }
+
+                            if (!id.IsValid() ||
                                 id.IsRevoked() ||
-                                (!idID.IsNull() && destId != idID && id.IsLocked()))
+                                (!idID.IsNull() && destId != idID && id.IsLocked(signHeight - 1)))
                             {
                                 destMap[destId] = dest;
                                 vCC.push_back(MakeCCcondOneSig(CKeyID(GetDestinationID(dest))));
@@ -499,8 +505,23 @@ static bool SignStepCC(const BaseSignatureCreator& creator, const CScript& scrip
                         //printf("...using key from wallet\n");
                     }
                 }
-                // to save space, use default only if we don't have all other private keys for signing
-                if (!(privKeys.size() && (privKeys.size() + defaultKeys.size()) == destMap.size()))
+
+                // to save space, use default only if we don't have all other private keys for signing, or a condition
+                // cannot reach its m without it
+                bool useDefault = !(privKeys.size() && (privKeys.size() + defaultKeys.size()) == destMap.size());
+                for (int i = 0; !useDefault && i < conditions.size(); i++)
+                {
+                    int nonDefault = 0;
+                    for (auto &oneDest : conditions[i].dests)
+                    {
+                        if (!defaultKeys.count(CKeyID(GetDestinationID(oneDest))))
+                        {
+                            nonDefault++;
+                        }
+                    }
+                    useDefault = conditions[i].m > nonDefault;
+                }
+                if (useDefault)
                 {
                     for (auto &oneDefaultKey : defaultKeys)
                     {

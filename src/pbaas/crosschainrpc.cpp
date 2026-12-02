@@ -356,6 +356,10 @@ uint256 CIdentitySignature::IdentitySignatureHash(const std::vector<uint160> &vd
     }
     else
     {
+        if (!IsValidHashType((CCurrencyDefinition::EHashTypes)hashType))
+        {
+            return uint256();
+        }
         CNativeHashWriter ss((CCurrencyDefinition::EHashTypes)hashType);
 
         bool crossChainLogging = LogAcceptCategory("notarysignatures") || LogAcceptCategory("identitysignatures");
@@ -463,6 +467,11 @@ CIdentitySignature::ESignatureVerification CIdentitySignature::CheckSignature(co
                                                                               const uint256 &msgHash,
                                                                               std::vector<std::vector<unsigned char>> *pDupSigs) const
 {
+    if (!IsValid())
+    {
+        return SIGNATURE_INVALID;
+    }
+
     CPubKey checkKey;
     std::set<uint160> keys;
     std::set<uint160> idKeys;
@@ -479,59 +488,21 @@ CIdentitySignature::ESignatureVerification CIdentitySignature::CheckSignature(co
 
     for (auto &oneSig : signatures)
     {
-        if (oneSig.size() != ECDSA_RECOVERABLE_SIZE)
+        // an entry that is not a signature of this identity adds nothing. A caller that asked for the list of
+        // entries adding nothing (pDupSigs) gets it there and grading goes on, as for a duplicate: a block merged
+        // from several evidence outputs may carry a stranger's entry under this identity. Every other caller stays strict
+        if (oneSig.size() != ECDSA_RECOVERABLE_SIZE ||
+            !checkKey.RecoverCompact(signatureHash, oneSig) ||
+            !idKeys.count(checkKey.GetID()))
         {
-            return SIGNATURE_INVALID;
-        }
-        if (!checkKey.RecoverCompact(signatureHash, oneSig))
-        {
-            return SIGNATURE_INVALID;
-        }
-        uint160 checkKeyID = checkKey.GetID();
-
-        if (!idKeys.count(checkKeyID))
-        {
-            if (LogAcceptCategory("notarysignatures"))
+            if (pDupSigs)
             {
-                printf("Invalid signature - recovered %s\nfrom signature %s\nfor hash %s\nexpected: %s\nidentity: %s\n", EncodeDestination(CKeyID(checkKeyID)).c_str(), EncodeBase64(std::string(oneSig.begin(), oneSig.end())).c_str(), signatureHash.GetHex().c_str(), idKeys.begin() == idKeys.end() ? "empty" : EncodeDestination(CKeyID(*idKeys.begin())).c_str(), signingID.ToUniValue().write(1,2).c_str());
-                LogPrintf("Invalid signature - recovered %s\nfrom signature %s\nfor hash %s\nexpected: %s\nidentity: %s\n", EncodeDestination(CKeyID(checkKeyID)).c_str(), EncodeBase64(std::string(oneSig.begin(), oneSig.end())).c_str(), signatureHash.GetHex().c_str(), idKeys.begin() == idKeys.end() ? "empty" : EncodeDestination(CKeyID(*idKeys.begin())).c_str(), signingID.ToUniValue().write(1,2).c_str());
-
-                UniValue vdxfCodesUni(UniValue::VARR);
-                UniValue vdxfCodeNamesUni(UniValue::VARR);
-                UniValue statementsUni(UniValue::VARR);
-                for (auto &oneItem : vdxfCodes)
-                {
-                    vdxfCodesUni.push_back(EncodeDestination(CIdentityID(oneItem)));
-                }
-                for (auto &oneItem : vdxfCodeNames)
-                {
-                    vdxfCodeNamesUni.push_back(oneItem);
-                }
-                for (auto &oneItem : statements)
-                {
-                    statementsUni.push_back(oneItem.GetHex());
-                }
-                printf("Ready to check signature on system: %s\nvdxfCodes: %s\nvdxfCodeNames: %s\nstatements: %s\nblockHeight: %u\nsigningID.name: %s\nprefixString: %s\nmsgHash: %s\n",
-                        EncodeDestination(CIdentityID(systemID)).c_str(),
-                        vdxfCodesUni.write().c_str(),
-                        vdxfCodeNamesUni.write().c_str(),
-                        statementsUni.write().c_str(),
-                        blockHeight,
-                        signingID.name.c_str(),
-                        prefixString.c_str(),
-                        msgHash.GetHex().c_str());
-                LogPrintf("Ready to check signature on system: %s\nvdxfCodes: %s\nvdxfCodeNames: %s\nstatements: %s\nblockHeight: %u\nsigningID.name: %s\nprefixString: %s\nmsgHash: %s\n",
-                        EncodeDestination(CIdentityID(systemID)).c_str(),
-                        vdxfCodesUni.write().c_str(),
-                        vdxfCodeNamesUni.write().c_str(),
-                        statementsUni.write().c_str(),
-                        blockHeight,
-                        signingID.name.c_str(),
-                        prefixString.c_str(),
-                        msgHash.GetHex().c_str());
+                pDupSigs->push_back(oneSig);
+                continue;
             }
             return SIGNATURE_INVALID;
         }
+        uint160 checkKeyID = checkKey.GetID();
 
         if (pDupSigs && keys.count(checkKeyID))
         {
@@ -563,8 +534,9 @@ CTransferDestination CTransferDestination::GetAuxDest(int destNum) const
     CTransferDestination retVal;
     if (destNum >= 0 && destNum < auxDests.size())
     {
-        ::FromVector(auxDests[destNum], retVal);
-        if (retVal.type & FLAG_DEST_AUX || retVal.auxDests.size())
+        bool success = false;
+        ::FromVector(auxDests[destNum], retVal, &success);
+        if (!success || retVal.type & FLAG_DEST_AUX || retVal.auxDests.size())
         {
             retVal.type = DEST_INVALID;
         }
@@ -657,6 +629,10 @@ uint160 DecodeCurrencyName(std::string currencyStr)
 }
 
 CCurrencyDefinition::CCurrencyDefinition(const UniValue &obj) :
+    notarizationProtocol(NOTARIZATION_INVALID),
+    proofProtocol(PROOF_INVALID),
+    startBlock(0),
+    endBlock(0),
     initialFractionalSupply(0),
     gatewayConverterIssuance(0),
     preLaunchDiscount(0),
@@ -876,7 +852,18 @@ CCurrencyDefinition::CCurrencyDefinition(const UniValue &obj) :
 
             if (IsFractional())
             {
-                preLaunchDiscount = AmountFromValueNoErr(find_value(obj, "prelaunchdiscount"));
+                int64_t preLaunchDiscount64 = AmountFromValueNoErr(find_value(obj, "prelaunchdiscount"));
+                int64_t preLaunchCarveOut64 = AmountFromValueNoErr(find_value(obj, "prelaunchcarveout"));
+                if (preLaunchDiscount64 < 0 ||
+                    preLaunchDiscount64 >= SATOSHIDEN ||
+                    preLaunchCarveOut64 < 0 ||
+                    preLaunchCarveOut64 >= SATOSHIDEN)
+                {
+                    nVersion = PBAAS_VERSION_INVALID;
+                    return;
+                }
+                preLaunchDiscount = preLaunchDiscount64;
+                preLaunchCarveOut = preLaunchCarveOut64;
 
                 UniValue initSupplyUni = find_value(obj, "initialsupply");
                 if (!initSupplyUni.isNull())
@@ -899,8 +886,6 @@ CCurrencyDefinition::CCurrencyDefinition(const UniValue &obj) :
                     printf("%s: cannot specify zero initial supply for fractional currency\n", __func__);
                     nVersion = PBAAS_VERSION_INVALID;
                 }
-
-                preLaunchCarveOut = AmountFromValueNoErr(find_value(obj, "prelaunchcarveout"));
 
                 // if weights are defined, use them as relative ratios of each member currency
                 if (weightArr.isArray() && weightArr.size())
@@ -1307,6 +1292,7 @@ CCurrencyDefinition::CCurrencyDefinition(const UniValue &obj) :
 CCurrencyDefinition::CCurrencyDefinition(const std::string &currencyName, bool testMode) :
     nVersion(VERSION_CURRENT),
     preLaunchDiscount(0),
+    preLaunchCarveOut(0),
     initialFractionalSupply(0),
     gatewayConverterIssuance(0),
     minNotariesConfirm(0),
@@ -1398,6 +1384,13 @@ CCurrencyDefinition::CCurrencyDefinition(const std::string &currencyName, bool t
     {
         nVersion = VERSION_INVALID;
     }
+}
+
+int32_t CCurrencyDefinition::MaxTransferExportCount(uint32_t chainTime) const
+{
+    return proofProtocol == PROOF_ETHNOTARIZATION ?
+            IsAfterSecondBridgeCleanupWindowStarts(chainTime) ? MAX_ETH_TRANSFER_EXPORTS_PER_BLOCK_POST_BRIDGE_CLEANUP : MAX_ETH_TRANSFER_EXPORTS_PER_BLOCK :
+            MAX_TRANSFER_EXPORTS_PER_BLOCK;
 }
 
 int64_t CCurrencyDefinition::GetTotalPreallocation() const
@@ -1559,6 +1552,14 @@ void DeleteOpRetObjects(std::vector<CBaseChainObject *> &ora)
 
 CCrossChainProof::CCrossChainProof(const UniValue &uniObj)
 {
+    static thread_local int crossChainProofJSONDepth = 0;
+    struct CDepthGuard { int &d; CDepthGuard(int &depth) : d(depth) { ++d; } ~CDepthGuard() { --d; } } depthGuard(crossChainProofJSONDepth);
+    if (crossChainProofJSONDepth > MAX_CROSSCHAINPROOF_DEPTH)
+    {
+        version = VERSION_INVALID;
+        return;
+    }
+
     version = uni_get_int(find_value(uniObj, "version"), VERSION_CURRENT);
     UniValue chainObjArr = find_value(uniObj, "chainobjects");
     if (chainObjArr.isArray())

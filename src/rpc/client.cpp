@@ -1835,6 +1835,10 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "registeridentity", 0},
     { "updateidentity", 0},
     { "setidentitytimelock", 1},
+    { "setidentitytrust", 0 },
+    { "getidentitytrust", 0 },
+    { "setcurrencytrust", 0 },
+    { "getcurrencytrust", 0 },
     { "recoveridentity", 0},
     { "signdata", 0},
     { "decryptdata", 0},
@@ -1848,6 +1852,7 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "closeoffers", 0},
     { "getvdxfid", 1},
     { "processupgradedata", 0},
+    { "generateadjustmentreport", 0},
     // Zcash addition
     { "z_setmigration", 0},
 };

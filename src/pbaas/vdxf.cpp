@@ -138,7 +138,7 @@ std::string TrimSpaces(const std::string &Name, bool removeDuals, const std::str
             utf8_int32_t outPoint;
             nextChar = utf8codepoint(nextChar, &outPoint);
 
-            if (toRemoveIdx < toRemove.size() && i++ == toRemove[toRemoveIdx])
+            if (toRemoveIdx < toRemove.size() && i == toRemove[toRemoveIdx])
             {
                 toRemoveIdx++;
                 continue;
@@ -156,6 +156,23 @@ std::string TrimSpaces(const std::string &Name, bool removeDuals, const std::str
     {
         return Name;
     }
+}
+
+bool HasOnlyUnicodeScalarValues(const std::string &name)
+{
+    const utf8_int8_t *p = (const utf8_int8_t *)name.c_str();
+    utf8_int32_t cp;
+    while (*p)
+    {
+        p = utf8codepoint(p, &cp);
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+    }
+    return true;
+}
+
+bool IsValidUTF8String(const std::string &name)
+{
+    return (name.find('\0') == std::string::npos && utf8valid(name.c_str()) == 0 && HasOnlyUnicodeScalarValues(name));
 }
 
 bool CVDXF::HasExplicitParent(const std::string &Name)
@@ -370,11 +387,8 @@ uint160 CVDXF::GetDataKey(const std::string &keyName, uint160 &nameSpaceID)
         {
             nameSpaceID = nsID;
         }
-        keyCopy.clear();
-        for (int i = 2; i < addressParts.size(); i++)
-        {
-            keyCopy = i == 2 ? addressParts[i] : keyCopy + ":" + addressParts[i];
-        }
+
+        keyCopy = keyName.substr(addressParts[0].size() + 2);
     }
 
     if (nameSpaceID.IsNull())
@@ -553,9 +567,13 @@ CVDXFEncryptor::CVDXFEncryptor(const UniValue &uni) :
 bool CVDXFEncryptor::GetDecryptionKey(const libzcash::SaplingIncomingViewingKey &ivk, std::vector<unsigned char> &decryptionKey)
 {
     uint256 dhsecret;
+    if (keyData.size() != 32)
+    {
+        return false;
+    }
     uint256 pk(keyData);
 
-    if (cipherData.size() <= CHACHA20POLY1305_CIPHEROVERHEAD ||
+    if (cipherData.size() < CHACHA20POLY1305_CIPHEROVERHEAD ||
         !librustzcash_sapling_ka_agree(pk.begin(), ivk.begin(), dhsecret.begin())) {
         return false;
     }
@@ -571,10 +589,14 @@ bool CVDXFEncryptor::GetDecryptionKey(const libzcash::SaplingIncomingViewingKey 
 bool CVDXFEncryptor::Decrypt(const libzcash::SaplingIncomingViewingKey &ivk, std::vector<unsigned char> &plainText, std::vector<unsigned char> *pSsk)
 {
     uint256 dhsecret;
+    if (keyData.size() != 32)
+    {
+        return false;
+    }
     uint256 pk(keyData);
 
-    if (encType != ENCRYPTION_CHACHA20POLY1305 || 
-        cipherData.size() <= CHACHA20POLY1305_CIPHEROVERHEAD ||
+    if (encType != ENCRYPTION_CHACHA20POLY1305 ||
+        cipherData.size() < CHACHA20POLY1305_CIPHEROVERHEAD ||
         !librustzcash_sapling_ka_agree(pk.begin(), ivk.begin(), dhsecret.begin())) {
         return false;
     }
@@ -610,8 +632,8 @@ bool CVDXFEncryptor::Decrypt(const libzcash::SaplingIncomingViewingKey &ivk, std
 
 bool CVDXFEncryptor::Decrypt(const std::vector<unsigned char> &decryptionKey, std::vector<unsigned char> &plainText)
 {
-    if (encType != ENCRYPTION_CHACHA20POLY1305 || 
-        cipherData.size() <= CHACHA20POLY1305_CIPHEROVERHEAD) {
+    if (encType != ENCRYPTION_CHACHA20POLY1305 ||
+        cipherData.size() < CHACHA20POLY1305_CIPHEROVERHEAD) {
         return false;
     }
 
@@ -620,7 +642,8 @@ bool CVDXFEncryptor::Decrypt(const std::vector<unsigned char> &decryptionKey, st
 
     plainText.resize(cipherData.size() - CHACHA20POLY1305_CIPHEROVERHEAD);
 
-    if (crypto_aead_chacha20poly1305_ietf_decrypt(
+    if (decryptionKey.size() != 32 ||
+        crypto_aead_chacha20poly1305_ietf_decrypt(
         plainText.data(), NULL,
         NULL,
         cipherData.data(), cipherData.size(),
@@ -644,7 +667,7 @@ bool CVDXFEncryptor::Encrypt(const libzcash::SaplingPaymentAddress &saplingAddre
     // Pick random esk
     librustzcash_sapling_generate_r(esk.begin());
 
-    if (encType != ENCRYPTION_CHACHA20POLY1305 || 
+    if (encType != ENCRYPTION_CHACHA20POLY1305 ||
         !librustzcash_sapling_ka_derivepublic(saplingAddress.d.begin(), esk.begin(), pk.begin())) {
         return false;
     }
@@ -726,6 +749,13 @@ CDataDescriptor::CDataDescriptor(const UniValue &uni) :
     ivk(ParseHex(uni_get_str(find_value(uni, "ivk")))),
     ssk(ParseHex(uni_get_str(find_value(uni, "ssk"))))
 {
+    if ((epk.size() && epk.size() != 32) ||
+        (ivk.size() && ivk.size() != 32) ||
+        (ssk.size() && ssk.size() != 32))
+    {
+        version = VERSION_INVALID;
+        return;
+    }
     if (uni.isNull())
     {
         version = VERSION_INVALID;
@@ -740,7 +770,7 @@ CDataDescriptor::CDataDescriptor(const UniValue &uni) :
         mimeType.resize(128);
     }
     SetFlags();
-    
+
     UniValue objUni = find_value(uni, "objectdata");
 
     if (objUni.isArray())
@@ -831,7 +861,7 @@ bool CDataDescriptor::DecryptData(std::vector<unsigned char> &plainText, std::ve
             return true;
         }
     }
-    if (!ivk.size() || !epk.size())
+    if (ivk.size() != 32 || epk.size() != 32)
     {
         return false;
     }
@@ -883,7 +913,7 @@ bool CDataDescriptor::GetSSK(std::vector<unsigned char> &Ssk) const
         return true;
     }
 
-    if (!ivk.size() || !epk.size())
+    if (ivk.size() != 32 || epk.size() != 32)
     {
         return false;
     }
@@ -1024,11 +1054,11 @@ bool CDataDescriptor::UnwrapEncryption(const std::vector<unsigned char> &decrypt
 bool CDataDescriptor::IsValid() const
 {
     bool basicValidation = version >= FIRST_VERSION && version <= LAST_VERSION && (flags & ~FLAG_MASK) == 0;
-    
+
     // Additional validation: ensure the label contains valid UTF-8
     if (basicValidation && HasLabel())
     {
-        if (utf8valid(label.c_str()) != 0)
+        if (!IsValidUTF8String(label))
         {
             LogPrint("contentmap", "%s: data descriptor label contains invalid UTF-8: %s\n", __func__, label.substr(0, 50).c_str());
             return false;
@@ -1037,7 +1067,7 @@ bool CDataDescriptor::IsValid() const
 
     if (basicValidation && HasMIME())
     {
-        if (utf8valid(mimeType.c_str()) != 0)
+        if (!IsValidUTF8String(mimeType))
         {
             LogPrint("contentmap", "%s: data descriptor MIME type contains invalid UTF-8: %s\n", __func__, mimeType.substr(0, 50).c_str());
             return false;
@@ -1065,15 +1095,25 @@ UniValue CDataDescriptor::ToUniValue() const
         }
     }
 
-    UniValue processedObject = CIdentity::VDXFDataToUniValue(objectData);
+    static thread_local int dataDescriptorDepth = 0;
+    struct CDepthGuard { int &d; CDepthGuard(int &depth) : d(depth) { ++d; } ~CDepthGuard() { --d; } } depthGuard(dataDescriptorDepth);
+    UniValue processedObject(UniValue::VARR);
+    if (dataDescriptorDepth > MAX_DATA_DESCRIPTOR_DEPTH)
+    {
+        processedObject.push_back(HexBytes(objectData.data(), objectData.size()));
+    }
+    else
+    {
+        processedObject = CIdentity::VDXFDataToUniValue(objectData);
+    }
 
     if (isText &&
         find_value(processedObject, EncodeDestination(CIdentityID(CVDXF_Data::CrossChainDataRefKey()))).isNull())
     {
         // Create a string from the binary data
         std::string messageStr(objectData.begin(), objectData.end());
-        
-        if (utf8valid(messageStr.c_str()) == 0) {
+
+        if (IsValidUTF8String(messageStr)) {
             // Safe to use as a message string
             UniValue objectDataUni(UniValue::VOBJ);
             objectDataUni.pushKV("message", messageStr);
@@ -1134,13 +1174,20 @@ CSignatureData::CSignatureData(const UniValue &uni) :
     sigType(uni_get_int(find_value(uni, "signaturetype"), TYPE_VERUSID_DEFAULT))
 {
     uint256 dataHash;
+    std::string hashStr = uni_get_str(find_value(uni, "signaturehash"));
+    if (hashStr.size() != 64 || !IsHex(hashStr))
+    {
+        version = VERSION_INVALID;
+        return;
+    }
     if (hashType == CVDXF::EHashTypes::HASH_SHA256)
     {
-        dataHash = uint256(ParseHex(uni_get_str(find_value(uni, "signaturehash"))));
+        std::vector<unsigned char> hashVec = ParseHex(hashStr);
+        dataHash = uint256(hashVec);
     }
     else
     {
-        dataHash.SetHex(uni_get_str(find_value(uni, "signaturehash")));
+        dataHash.SetHex(hashStr);
     }
     signatureHash = std::vector<unsigned char>(dataHash.begin(), dataHash.end());
 
@@ -1182,7 +1229,7 @@ UniValue CSignatureData::ToUniValue() const
     ret.pushKV("version", (int64_t)version);
     ret.pushKV("systemid", EncodeDestination(CIdentityID(systemID)));
     ret.pushKV("hashtype", hashType);
-    if (hashType == CVDXF::EHashTypes::HASH_SHA256)
+    if (hashType == CVDXF::EHashTypes::HASH_SHA256 || signatureHash.size() != sizeof(uint256))
     {
         ret.pushKV("signaturehash", HexBytes(signatureHash.data(), signatureHash.size()));
     }
@@ -1671,16 +1718,16 @@ UniValue CVDXFMMRDescriptor::ToUniValue() const
 bool CCredential::IsValid() const
 {
     bool basicValid = (version >= VERSION_FIRST && version <= VERSION_LAST) && credentialKey != uint160();
-    
+
     // Validate UTF-8 in label field
     if (basicValid && !label.empty())
     {
-        if (utf8valid(label.c_str()) != 0)
+        if (!IsValidUTF8String(label))
         {
             return false;
         }
     }
-    
+
     return basicValid;
 }
 

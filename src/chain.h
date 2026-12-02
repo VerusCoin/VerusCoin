@@ -172,19 +172,21 @@ class CChainPower
         arith_uint256 chainWork;
         arith_uint256 chainStake;
         int32_t nHeight;
+        bool stakeWeighted;         // from a solution version >= 9 block index; selects the stake-weighted comparison
 
-        CChainPower() : nHeight(0), chainStake(0), chainWork(0) {}
+        CChainPower() : nHeight(0), chainStake(0), chainWork(0), stakeWeighted(false) {}
         CChainPower(CBlockIndex *pblockIndex);
         CChainPower(CBlockIndex *pblockIndex, const arith_uint256 &stake, const arith_uint256 &work);
-        CChainPower(int32_t height) : nHeight(height), chainStake(0), chainWork(0) {}
+        CChainPower(int32_t height) : nHeight(height), chainStake(0), chainWork(0), stakeWeighted(false) {}
         CChainPower(int32_t height, const arith_uint256 &stake, const arith_uint256 &work) :
-                    nHeight(height), chainStake(stake), chainWork(work) {}
+                    nHeight(height), chainStake(stake), chainWork(work), stakeWeighted(false) {}
 
         CChainPower &operator=(const CChainPower &chainPower)
         {
             chainWork = chainPower.chainWork;
             chainStake = chainPower.chainStake;
             nHeight = chainPower.nHeight;
+            stakeWeighted = chainPower.stakeWeighted;
             return *this;
         }
 
@@ -230,6 +232,8 @@ class CChainPower
             chainWork += nChainWork;
             return *this;
         }
+
+        static int Compare(const CChainPower &p1, const CChainPower &p2);
 
         friend bool operator==(const CChainPower &p1, const CChainPower &p2);
 
@@ -278,7 +282,13 @@ public:
     int64_t immature;       // how much in this block is immature
     uint32_t maturity;      // when do the immature funds in this block mature?
 
-    int8_t segid; // jl777 fields
+    //! (memory only) PoS-format headers under this block accepted from headers messages and still without a body
+    enum {
+        POS_DATALESS_COUNTED = 1,
+        POS_DATALESS_DEFERRED = 2
+    };
+    uint16_t nDatalessPosChildren;
+    uint8_t statusFlags;
 
     //! Which # file this block is stored in (blk?????.dat)
     int nFile;
@@ -351,7 +361,8 @@ public:
         newcoins = zfunds = 0;
         maturity = 0;
         immature = 0;
-        segid = -2;
+        statusFlags = 0;
+        nDatalessPosChildren = 0;
         pprev = NULL;
         pskip = NULL;
         nFile = 0;
@@ -575,9 +586,26 @@ public:
         return 0;
     }
 
+    // a block carrying solution version 9 or later; its chain power compares with the stake term live
+    bool IsStakeWeightedPower() const
+    {
+        return nVersion == CBlockHeader::VERUS_V2 && CConstVerusSolutionVector::Version(nSolution.nSolution()) >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
+    }
+
+    bool HasDoubleCappedTransactionMap() const
+    {
+        if (nVersion == CBlockHeader::VERUS_V2)
+        {
+            return CConstVerusSolutionVector::Version(nSolution.nSolution()) >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
+        }
+        return 0;
+    }
+
     int PartialTransactionProofVersion() const
     {
-        return HasCappedTransactionMap() ? CPartialTransactionProof::VERSION_TXHASH_CAP : CPartialTransactionProof::VERSION_CURRENT;
+        return HasCappedTransactionMap() ?
+                (HasDoubleCappedTransactionMap() ? CPartialTransactionProof::VERSION_TXHASH_CAP_DOUBLE : CPartialTransactionProof::VERSION_TXHASH_CAP) :
+                CPartialTransactionProof::VERSION_FIRST;
     }
 
     static std::string BlockEntropyKeyName()
@@ -729,6 +757,13 @@ class CChain;
 typedef CMerkleMountainRange<ChainMMRNode, CChunkedLayer<ChainMMRNode, 9>, COverlayNodeLayer<ChainMMRNode, CChain>> ChainMerkleMountainRange;
 typedef CMerkleMountainView<ChainMMRNode, CChunkedLayer<ChainMMRNode, 9>, COverlayNodeLayer<ChainMMRNode, CChain>> ChainMerkleMountainView;
 
+struct CBlock1TimeScope
+{
+    uint32_t prev;
+    CBlock1TimeScope(uint32_t block1Time);
+    ~CBlock1TimeScope();
+};
+
 /** An in-memory indexed chain of blocks.
  * With Verus and PBaaS chains, this also provides a complete Merkle Mountain Range (MMR) for the chain at all times,
  * enabling proof of any transaction that can be exported and trusted on any chain that has a trusted oracle or other lite proof of this chain.
@@ -776,12 +811,7 @@ public:
         return (*this)[height > nTip ? nTip : height];
     }
 
-    // Returns nTime of that block, or 0 when the chain has no blocks.
-    inline uint32_t ChainTimeAtOrBefore(uint32_t height) const
-    {
-        CBlockIndex *pIndex = ChainIndexAtOrBefore(height);
-        return pIndex ? pIndex->nTime : 0;
-    }
+    uint32_t ChainTimeAtOrBefore(uint32_t height) const;
 
     uint256 GetVerusEntropyHash(int forHeight, int *pPOSheight=nullptr, int *pPOWheight=nullptr, int *pALTheight=nullptr, int *pFirstBlockHeight=nullptr, int *pSecondBlockHeight=nullptr) const;
     static uint256 CombineForPastHash(const uint256 &firstComponent, const uint256 &secondComponent);

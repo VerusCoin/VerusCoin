@@ -55,7 +55,6 @@ class CValidationState;
 class PrecomputedTransactionData;
 
 struct CNodeStateStats;
-#define DEFAULT_MEMPOOL_EXPIRY 1
 
 /** Default for -blockmaxsize and -blockminsize, which control the range of sizes the mining code will create **/
 static const unsigned int DEFAULT_BLOCK_MAX_SIZE = MAX_BLOCK_SIZE;
@@ -128,6 +127,9 @@ static const unsigned int INVENTORY_BROADCAST_INTERVAL = 5;
 /** Maximum number of inventory items to send per transmission.
  *  Limits the impact of low-fee transaction floods. */
 static const unsigned int INVENTORY_BROADCAST_MAX = 7 * INVENTORY_BROADCAST_INTERVAL;
+
+/** Number of seconds required between peer mempool requests */
+static const unsigned int MEMPOOL_REQUEST_INTERVAL = 30;
 
 //static const bool DEFAULT_ADDRESSINDEX = false;
 //static const bool DEFAULT_SPENTINDEX = false;
@@ -287,6 +289,22 @@ std::string GetWarnings(const std::string& strFor);
 /** Retrieve a transaction (from memory pool, or from disk, if possible) */
 bool GetTransaction(const uint256 &hash, CTransaction &tx, const Consensus::Params& params, uint256 &hashBlock, bool fAllowSlow = false);
 bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock, bool fAllowSlow = false);
+// resolves the output an input spends from the mempool or the UTXO set, else from the block store,
+// counting every block-store attempt against parentLoads; requires cs_main
+bool GetSpentOutput(const COutPoint &prevout, CTxOut &txOut, int &parentLoads, int maxParentLoads);
+
+// per-transaction precheck state, reset by ContextualCheckTransaction before the output loop. One instance,
+// file-local in main.cpp, reached only through PrecheckTxContext(); every precheck pass runs under cs_main,
+// which serialises the passes, so it needs neither extern nor thread_local.
+struct CPrecheckTxContext
+{
+    int parentLoads = 0;                                                                 // block-store loads spent by this transaction's prechecks
+    std::map<std::tuple<uint256, uint160, uint32_t, bool>, bool> unresolvedIDSpends;     // CheckIdentitySpends results with an unresolved input, this pass only
+    void Reset() { parentLoads = 0; unresolvedIDSpends.clear(); }
+};
+CPrecheckTxContext &PrecheckTxContext();
+static const int MAX_PRECHECK_PARENT_LOADS = 16;
+
 /** Find the best known block, and make it the tip of the block chain */
 bool ActivateBestChain(CValidationState& state, const CChainParams& chainparams, const CBlock* pblock = NULL);
 CAmount GetBlockSubsidy(int nHeight, const Consensus::Params& consensusParams);
@@ -329,7 +347,7 @@ bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState &state, const CTransa
                         bool* pfMissingInputs, bool fRejectAbsurdFee=false, int dosLevel=-1);
 bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree, bool fLimitDust,
                            bool* pfMissingInputs, bool fRejectAbsurdFee=false, int dosLevel=-1, int32_t simHeight = 0,
-                           int expireThreshold=TX_EXPIRING_SOON_THRESHOLD);
+                           int expireThreshold=TX_EXPIRING_SOON_THRESHOLD, bool fEnforceMempoolLimit=true);
 
 
 struct CNodeStateStats {
@@ -388,9 +406,13 @@ bool ContextualCheckInputs(const CTransaction& tx, CValidationState &state, cons
                            std::vector<CScriptCheck> *pvChecks = NULL);
 
 /** Check a transaction contextually against a set of consensus rules */
-bool ContextualCheckTransaction(const CTransaction& tx, CValidationState &state,
-                                const CChainParams& chainparams, int nHeight, int dosLevel,
-                                bool (*isInitBlockDownload)(const CChainParams&) = IsInitialBlockDownload);
+bool ContextualCheckTransaction(const CTransaction& tx,
+                                CValidationState &state,
+                                const CChainParams& chainparams,
+                                int nHeight,
+                                int dosLevel,
+                                bool (*isInitBlockDownload)(const CChainParams&) = IsInitialBlockDownload,
+                                bool fSkipShieldedProofs = false);
 
 /** Apply the effects of this transaction on the UTXO set represented by view */
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, int nHeight);
@@ -404,7 +426,7 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
 /** Check for standard transaction types
  * @return True if all outputs (scriptPubKeys) use only standard transaction forms
  */
-bool IsStandardTx(const CTransaction& tx, std::string& reason, bool fLimitDust, const CChainParams& chainparams, int nHeight = 0);
+bool IsStandardTx(const CTransaction& tx, std::string& reason, bool fLimitDust, const CChainParams& chainparams, int nHeight = 0, bool fMempoolPolicy = true);
 
 namespace Consensus {
 
@@ -461,6 +483,7 @@ private:
     ScriptError error;
     PrecomputedTransactionData *txdata;
     std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> idMap;
+    bool excludePublishedSigners = false;
 
 public:
     CScriptCheck(): amount(0), ptxTo(0), nIn(0), nFlags(0), cacheStore(false), consensusBranchId(0), error(SCRIPT_ERR_UNKNOWN_ERROR) {}
@@ -481,8 +504,10 @@ public:
         std::swap(error, check.error);
         std::swap(txdata, check.txdata);
         std::swap(idMap, check.idMap);
+        std::swap(excludePublishedSigners, check.excludePublishedSigners);
     }
 
+    void SetExcludePublishedSigners(bool exclude) { excludePublishedSigners = exclude; }
     void SetIDMap(const std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> &map) { idMap = map; }
 
     ScriptError GetScriptError() const { return error; }

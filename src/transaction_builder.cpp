@@ -291,7 +291,7 @@ TransactionBuilderResult TransactionBuilder::Build(bool throwTxWithPartialSig)
     CAmount nValueIn = 0;
 
     {
-        LOCK(mempool.cs);
+        LOCK2(cs_main, mempool.cs);
         CCoinsView dummy;
         CCoinsViewCache view(&dummy);
         CCoinsViewMemPool viewMemPool(pcoinsTip, mempool);
@@ -619,13 +619,16 @@ TransactionBuilderResult TransactionBuilder::Build(bool throwTxWithPartialSig)
         auto tIn = tIns[nIn];
         SignatureData sigdata;
         bool signSuccess = ProduceSignature(
-            TransactionSignatureCreator(keystore, &txNewConst, nIn, tIn.value, tIn.scriptPubKey), tIn.scriptPubKey, sigdata, consensusBranchId);
+            TransactionSignatureCreator(keystore, &txNewConst, nIn, tIn.value, tIn.scriptPubKey, nHeight), tIn.scriptPubKey, sigdata, consensusBranchId);
 
         if (!signSuccess) {
-            UniValue jsonTx(UniValue::VOBJ);
-            extern void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry);
-            TxToUniv(txNewConst, uint256(), jsonTx);
-            printf("Failed to sign for script, input %d:\n%s\n", nIn, jsonTx.write(1,2).c_str());
+            if (LogAcceptCategory("txbuilder"))
+            {
+                UniValue jsonTx(UniValue::VOBJ);
+                extern void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry);
+                TxToUniv(txNewConst, uint256(), jsonTx);
+                printf("Failed to sign for script, input %d:\n%s\n", nIn, jsonTx.write(1,2).c_str());
+            }
             if (throwTxWithPartialSig)
             {
                 throwPartialSig = true;

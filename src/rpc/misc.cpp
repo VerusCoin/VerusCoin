@@ -56,7 +56,6 @@ int32_t komodo_longestchain();
 uint32_t komodo_chainactive_timestamp();
 extern int32_t KOMODO_LASTMINED,JUMBLR_PAUSE,KOMODO_LONGESTCHAIN;
 extern char ASSETCHAINS_SYMBOL[KOMODO_ASSETCHAIN_MAXLEN];
-uint32_t komodo_segid32(char *coinaddr);
 bool GetCoinSupply(int64_t &transparentSupply, int64_t *pzsupply, int64_t *pimmaturesupply, uint32_t height);
 int32_t notarizedtxid_height(char *dest,char *txidstr,int32_t *kmdnotarized_heightp);
 
@@ -113,9 +112,11 @@ UniValue getinfo(const UniValue& params, bool fHelp)
     obj.push_back(Pair("version", CLIENT_VERSION));
     obj.push_back(Pair("protocolversion", PROTOCOL_VERSION));
     obj.push_back(Pair("chainid", EncodeDestination(CIdentityID(ASSETCHAINS_CHAINID))));
-    if (ConnectedChains.FirstNotaryChain().IsValid())
+
+    CRPCChainData notaryChain = ConnectedChains.FirstNotaryChain();
+    if (notaryChain.IsValid())
     {
-        obj.push_back(Pair("notarychainid", EncodeDestination(CIdentityID(ConnectedChains.FirstNotaryChain().GetID()))));
+        obj.push_back(Pair("notarychainid", EncodeDestination(CIdentityID(notaryChain.GetID()))));
     }
     obj.push_back(Pair("name", ConnectedChains.GetFriendlyCurrencyName(ASSETCHAINS_CHAINID)));
     if (confirmedRoot.IsValid())
@@ -485,7 +486,6 @@ UniValue validateaddress(const UniValue& params, bool fHelp)
 
         CScript scriptPubKey = GetScriptForDestination(dest);
         ret.push_back(Pair("scriptPubKey", HexStr(scriptPubKey.begin(), scriptPubKey.end())));
-        ret.push_back(Pair("segid", (int32_t)komodo_segid32((char *)params[0].get_str().c_str()) & 0x3f));
 #ifdef ENABLE_WALLET
         isminetype mine = pwalletMain ? IsMine(*pwalletMain, dest) : ISMINE_NO;
         ret.push_back(Pair("ismine", (mine & ISMINE_SPENDABLE) ? true : false));
@@ -875,7 +875,7 @@ CIdentitySignature::ESignatureVerification CheckBasicIDSignature(uint256 msgHash
         signature = CIdentitySignature();
     }
 
-    if (signature.signatures.size())
+    if (signature.IsValid() && signature.signatures.size())
     {
         if (msgHash.IsNull())
         {
@@ -959,8 +959,11 @@ UniValue verifyhash(const UniValue& params, bool fHelp)
             "1. \"t-addr or identity\" (string, required) The transparent address or identity that signed the data.\n"
             "2. \"signature\"       (string, required) The signature provided by the signer in base 64 encoding (see signmessage/signfile).\n"
             "3. \"hexhash\"         (string, required) Hash of the message or file that was signed.\n"
-            "3. \"checklatest\"     (bool, optional)   If true, checks signature validity based on latest identity. defaults to false,\n"
-            "                                          which determines validity of signing height stored in signature.\n"
+            "4. \"checklatest\"     (bool, optional)   Default false: verifies against the identity's primary addresses as they were at the\n"
+            "                                          block height recorded inside the signature, so the result proves that the keys which\n"
+            "                                          controlled the identity at that height produced it; a signature made with former keys,\n"
+            "                                          or before a revocation, still verifies. True: verifies against the identity's current\n"
+            "                                          primary addresses and fails if it can no longer be verified with the active addresses.\n"
             "\nResult:\n"
             "true|false   (boolean) If the signature is verified or not.\n"
             "\nExamples:\n"
@@ -1047,8 +1050,11 @@ UniValue verifymessage(const UniValue& params, bool fHelp)
             "1. \"t-addr or identity\" (string, required) The transparent address or identity that signed the message.\n"
             "2. \"signature\"       (string, required) The signature provided by the signer in base 64 encoding (see signmessage).\n"
             "3. \"message\"         (string, required) The message that was signed.\n"
-            "3. \"checklatest\"     (bool, optional)   If true, checks signature validity based on latest identity. defaults to false,\n"
-            "                                          which determines validity of signing height stored in signature.\n"
+            "4. \"checklatest\"     (bool, optional)   Default false: verifies against the identity's primary addresses as they were at the\n"
+            "                                          block height recorded inside the signature, so the result proves that the keys which\n"
+            "                                          controlled the identity at that height produced it; a signature made with former keys,\n"
+            "                                          or before a revocation, still verifies. True: verifies against the identity's current\n"
+            "                                          primary addresses and fails if it can no longer be verified with the active addresses.\n"
             "\nResult:\n"
             "true|false   (boolean) If the signature is verified or not.\n"
             "\nExamples:\n"
@@ -1129,8 +1135,11 @@ UniValue verifyfile(const UniValue& params, bool fHelp)
             "1. \"t-addr or identity\" (string, required) The transparent address or identity that signed the file.\n"
             "2. \"signature\"       (string, required) The signature provided by the signer in base 64 encoding (see signfile).\n"
             "3. \"filename\"        (string, required) The file, which must be available locally to the daemon and that was signed.\n"
-            "3. \"checklatest\"     (bool, optional)   If true, checks signature validity based on latest identity. defaults to false,\n"
-            "                                          which determines validity of signing height stored in signature.\n"
+            "4. \"checklatest\"     (bool, optional)   Default false: verifies against the identity's primary addresses as they were at the\n"
+            "                                          block height recorded inside the signature, so the result proves that the keys which\n"
+            "                                          controlled the identity at that height produced it; a signature made with former keys,\n"
+            "                                          or before a revocation, still verifies. True: verifies against the identity's current\n"
+            "                                          primary addresses and fails if it can no longer be verified with the active addresses.\n"
             "\nResult:\n"
             "true|false   (boolean) If the signature is verified or not.\n"
             "\nExamples:\n"
@@ -1234,8 +1243,11 @@ UniValue verifysignature(const UniValue& params, bool fHelp)
             "  \"boundhashes\":[\"hexhash\", ...],                              (array, optional)  Array of bound hash values\n"
             "  \"hashtype\"                                                     (string, optional) one of: \"sha256\", \"sha256D\", \"blake2b\", \"keccak256\", defaults to sha256\n"
             "  \"signature\"                                                    (string, optional) The current signature of the message encoded in base 64\n"
-            "  \"checklatest\"                                                  (bool, optional)   If true, checks signature validity based on latest identity. defaults to false,\n"
-            "                                                                                      which determines validity of signing height stored in signature.\n"
+            "  \"checklatest\"     (bool, optional)    Default false: verifies against the identity's primary addresses as they were at the\n"
+            "                                          block height recorded inside the signature, so the result proves that the keys which\n"
+            "                                          controlled the identity at that height produced it; a signature made with former keys,\n"
+            "                                          or before a revocation, still verifies. True: verifies against the identity's current\n"
+            "                                          primary addresses and fails if it can no longer be verified with the active addresses.\n"
             "}\n"
 
             "\nResult:\n"
@@ -1319,10 +1331,9 @@ UniValue verifysignature(const UniValue& params, bool fHelp)
     if (dest.which() != COptCCParams::ADDRTYPE_ID &&
         ((vdxfKeys.isArray() && vdxfKeys.size()) ||
             (vdxfKeyNames.isArray() && vdxfKeyNames.size()) ||
-            (boundHashes.isArray() && vdxfKeyNames.size()) ||
-            strSignature.size()))
+            (boundHashes.isArray() && boundHashes.size())))
     {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "When signing with public key and not identity, cannot include vdxf keys, vdxf key names, bound hashes, or multisig");
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "When signing with public key and not identity, cannot include vdxf keys, vdxf key names, or bound hashes");
     }
 
     uint256 msgHash;
@@ -1402,47 +1413,61 @@ UniValue verifysignature(const UniValue& params, bool fHelp)
 
         uint32_t nHeight = chainActive.Height();
 
-        CIdentity identity;
-
-        identity = CIdentity::LookupIdentity(GetDestinationID(dest));
-        if (identity.IsValidUnrevoked())
+        CIdentitySignature identitySig = CIdentitySignature(nHeight, std::vector<unsigned char>(), hashType, CIdentitySignature::VERSION_ETHBRIDGE);
+        if (!strSignature.empty())
         {
-            UniValue ret(UniValue::VOBJ);
-
-            CIdentitySignature identitySig = CIdentitySignature(nHeight, std::vector<unsigned char>(), hashType, CIdentitySignature::VERSION_ETHBRIDGE);
-            if (!strSignature.empty())
+            std::vector<unsigned char> sigVec;
+            try
             {
-                std::vector<unsigned char> sigVec;
-                try
-                {
-                    bool fInvalid = false;
-                    sigVec = DecodeBase64(strSignature.c_str(), &fInvalid);
-                    if (fInvalid)
-                    {
-                        sigVec.clear();
-                    }
-                    if (sigVec.size())
-                    {
-                        identitySig = CIdentitySignature(sigVec);
-                        if (!identitySig.IsValid() || identitySig.blockHeight > (nHeight + 1))
-                        {
-                            sigVec.clear();
-                        }
-                    }
-                }
-                catch(const std::exception& e)
+                bool fInvalid = false;
+                sigVec = DecodeBase64(strSignature.c_str(), &fInvalid);
+                if (fInvalid)
                 {
                     sigVec.clear();
                 }
-                if (!sigVec.size())
+                if (sigVec.size())
                 {
-                    throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid pre-existing signature");
+                    identitySig = CIdentitySignature(sigVec);
+                    if (!identitySig.IsValid() || identitySig.blockHeight > (nHeight + 1))
+                    {
+                        sigVec.clear();
+                    }
                 }
             }
-            else
+            catch(const std::exception& e)
             {
-                throw JSONRPCError(RPC_INVALID_PARAMS, "Missing or invalid \"signature\"");
+                sigVec.clear();
             }
+            if (!sigVec.size())
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid pre-existing signature");
+            }
+        }
+        else
+        {
+            throw JSONRPCError(RPC_INVALID_PARAMS, "Missing or invalid \"signature\"");
+        }
+
+        CIdentity identity;
+
+        // default verifies against the identity as it was at the height recorded in the signature,
+        // as verifyhash, verifymessage and verifyfile do; checklatest uses the current identity
+        if (!checkLatest)
+        {
+            identity = CIdentity::LookupIdentity(GetDestinationID(dest), identitySig.blockHeight);
+            if (!identity.IsValidUnrevoked())
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Identity was not valid at the signature's block height");
+            }
+        }
+        else
+        {
+            identity = CIdentity::LookupIdentity(GetDestinationID(dest));
+        }
+
+        if (identity.IsValidUnrevoked())
+        {
+            UniValue ret(UniValue::VOBJ);
 
             // go through VDXF keys, VDXF key names, and bound hashes
             std::vector<uint160> vdxfCodes;
@@ -1558,7 +1583,7 @@ UniValue verifysignature(const UniValue& params, bool fHelp)
         }
         else
         {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Identity is revoked and cannot sign");
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Identity is revoked and signature cannot be validated");
         }
     }
     else
@@ -1566,11 +1591,6 @@ UniValue verifysignature(const UniValue& params, bool fHelp)
         const CKeyID *keyID = boost::get<CKeyID>(&dest);
         if (!keyID) {
             throw JSONRPCError(RPC_TYPE_ERROR, "Address does not refer to key");
-        }
-
-        CKey key;
-        if (!pwalletMain->GetKey(*keyID, key)) {
-            throw JSONRPCError(RPC_WALLET_ERROR, "Private key not available");
         }
 
         CHashWriterSHA256 ss(SER_GETHASH, PROTOCOL_VERSION);
@@ -2251,7 +2271,7 @@ UniValue getaddressdeltas(const UniValue& params, bool fHelp)
                     {
                         const CScript &scriptPubKey = curTx.vout[it->first.index].scriptPubKey;
                         COptCCParams p;
-                        
+
                         if (scriptPubKey.IsPayToCryptoCondition(p) && p.IsValid())
                         {
                             // VDXF tags are stored in the master COptCCParams vKeys array (last element of vData)
@@ -2273,7 +2293,7 @@ UniValue getaddressdeltas(const UniValue& params, bool fHelp)
                                 }
                             }
                         }
-                        
+
                         // Skip this output if it doesn't have the matching tag
                         if (!outputHasTag)
                         {
@@ -2588,6 +2608,7 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
 			    "\nArguments:\n"
 			    "  \"{\"                        (object, required) Adjustement data object\n"
                 "      \"currencyadjustments\": {\"currencyname\":fractionofsatoshi,..},\n"
+                "      \"restitutionconversions\": {\"currencyname\":conversionratetorestitutioncurrency,..},\n"
                 "      \"currencydefinitions\": [{currencydefinition},..],              \n"
                 "      \"currencystates\":      [{currencystate},..],                   \n"
                 "      \"adjustingaddresses\":  {\"chainid\":\"address\",...},          \n"
@@ -2595,6 +2616,9 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
                 "      \"offchaintransactions\": [\"hextx\",...],         \n"
                 "      \"allfundedtransactions\": [\"hextx\",...],         \n"
                 "      \"sendtransactions\":    bool - default false, sends transactions if funded and signed\n"
+                "      \"currencyreportonly\":  bool - default false, do not run full report and only output currencies and states\n"
+                "      \"currencyoverrides\":   {\"basket\": {} | {\"preservesupply\": amount, \"disgorgeexcess\": {\"reserve\": fraction, ...}}, ...}\n"
+                "                                optional: exclude basket, keep extra supply & same share of reserves, or disgorge excess to basket's holders\n"
 			    "  \"}\"\n"
 			    "\nResult:\n"
 			    "{\n"
@@ -2626,6 +2650,7 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
     }
 
     UniValue currencyAdjustmentsUni = find_value(params[0], "currencyadjustments");
+    UniValue restitutionConversionsUni = find_value(params[0], "restitutionconversions");
     UniValue currenciesUni = find_value(params[0], "currencydefinitions");
     UniValue currencyStatesUni = find_value(params[0], "currencystates");
     UniValue adjustingDestinationsUni = find_value(params[0], "adjustingaddresses");
@@ -2633,15 +2658,17 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
     UniValue offChainTransactionsUni = find_value(params[0], "offchaintransactions");
     UniValue fundedTransactionsUni = find_value(params[0], "allfundedtransactions");
     bool sendTransactions = uni_get_bool(find_value(params[0], "sendtransactions"));
+    bool currencyReportOnly = uni_get_bool(find_value(params[0], "currencyreportonly"));
 
     if (!currencyAdjustmentsUni.isObject() ||
-        !(currenciesUni.isArray() && currenciesUni.size() != 0 && currenciesUni[0].isObject()) ||
-        !(currencyStatesUni.isArray() && currencyStatesUni.size() != 0 && currencyStatesUni[0].isObject()) ||
+        !restitutionConversionsUni.isObject() ||
+        !(currenciesUni.isArray() && (currenciesUni.size() == 0 || currenciesUni[0].isObject())) ||
+        !(currencyStatesUni.isArray() && (currencyStatesUni.size() == 0 || currencyStatesUni[0].isObject())) ||
         !adjustingDestinationsUni.isObject() ||
         !chainExpiriesUni.isObject() ||
         (!offChainTransactionsUni.isNull() && !offChainTransactionsUni.isArray()))
     {
-        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. Must include currencyadjustments {}, currencydefinitions [], currencystates [], adjustingaddresses {}, and expirybychain {}.");
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. Must include currencyadjustments {}, restitutionconversions {}, currencydefinitions [], currencystates [], adjustingaddresses {}, and expirybychain {}.");
     }
 
     std::vector<CMutableTransaction> offChainTransactions;
@@ -2661,7 +2688,7 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
         CTransaction tx;
         if (!DecodeHexTx(tx, uni_get_str(fundedTransactionsUni[i])))
         {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "If passing offchaintransactions, they must be in a json array of hex-string encoded transactions.");
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "If passing transactions to sign, they must be in a json array of hex-string encoded transactions.");
         }
         fundedTransactionsToSign.push_back(tx);
     }
@@ -2679,13 +2706,96 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
         currencyAdjustments.valueMap[curID] = nValue;
     }
 
+    CCurrencyValueMap restitutionConversions;
+    for (auto oneKey : restitutionConversionsUni.getKeys())
+    {
+        uint160 curID = ValidateCurrencyName(oneKey);
+        CAmount nValue = AmountFromValueNoErr(find_value(restitutionConversionsUni, oneKey));
+        if (curID.IsNull() || nValue == 0)
+        {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. restitutionconversions must specify each adjusting valid currency and non-0 value as a conversion rate to restitution.");
+        }
+        restitutionConversions.valueMap[curID] = nValue;
+    }
+    if (currencyAdjustments.valueMap.size() != restitutionConversions.valueMap.size() ||
+        currencyAdjustments.valueMap.size() != restitutionConversions.IntersectingValues(currencyAdjustments).valueMap.size())
+    {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. restitutionconversions must include conversion rates for all currencies in currencyadjustments.");
+    }
+
+    // optional per-basket overrides: {"basket": {}} removes the basket from the adjustment; {"basket": {"preservesupply": amount}}
+    // leaves that amount of its supply, and the same fraction of every reserve, untouched (tokens held where the cleanup cannot
+    // reach them, such as a gateway's reserve deposits); {"basket": {"disgorgeexcess": {"reserve": fraction, ...}}} disgorges that
+    // fraction of each named reserve from the basket in addition to the cut, paid to the basket's direct and indirect holders by
+    // their share like every reimbursement, a margin for a basket whose cross prices sit near one satoshi. The two keys may be
+    // combined. Neither changes how holders are cut.
+    std::set<uint160> excludedBaskets;
+    std::map<uint160, CAmount> preservedSupply;
+    std::map<uint160, CCurrencyValueMap> disgorgeExcess;
+    UniValue currencyOverridesUni = find_value(params[0], "currencyoverrides");
+    if (!currencyOverridesUni.isNull())
+    {
+        if (!currencyOverridesUni.isObject())
+        {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencyoverrides must be an object of {\"basket\": {} | {\"preservesupply\": amount}}.");
+        }
+        for (auto oneKey : currencyOverridesUni.getKeys())
+        {
+            uint160 basketID = ValidateCurrencyName(oneKey);
+            UniValue oneOverride = find_value(currencyOverridesUni, oneKey);
+            if (basketID.IsNull() || !oneOverride.isObject())
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencyoverrides keys must be valid currencies with an object value.");
+            }
+            if (oneOverride.getKeys().size() == 0)
+            {
+                excludedBaskets.insert(basketID);
+                continue;
+            }
+            for (auto oneField : oneOverride.getKeys())
+            {
+                if (oneField == "preservesupply")
+                {
+                    CAmount preserved = AmountFromValueNoErr(find_value(oneOverride, oneField));
+                    if (preserved <= 0)
+                    {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencyoverrides preservesupply must be a positive amount.");
+                    }
+                    preservedSupply[basketID] = preserved;
+                }
+                else if (oneField == "disgorgeexcess")
+                {
+                    UniValue excessUni = find_value(oneOverride, oneField);
+                    if (!excessUni.isObject())
+                    {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencyoverrides disgorgeexcess must be {\"reserve\": fraction, ...}.");
+                    }
+                    for (auto oneReserve : excessUni.getKeys())
+                    {
+                        uint160 reserveID = ValidateCurrencyName(oneReserve);
+                        CAmount excess = AmountFromValueNoErr(find_value(excessUni, oneReserve));
+                        if (reserveID.IsNull() || excess <= 0 || excess >= SATOSHIDEN)
+                        {
+                            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencyoverrides disgorgeexcess names valid reserves with fractions between 0 and 1.");
+                        }
+                        disgorgeExcess[basketID].valueMap[reserveID] = excess;
+                    }
+                }
+                else
+                {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. a currencyoverrides value is {} or an object with preservesupply and/or disgorgeexcess.");
+                }
+            }
+        }
+    }
+
     std::map<uint160,CCurrencyDefinition> crossChainCurrencies;
     for (auto oneObj : currenciesUni.getValues())
     {
         CCurrencyDefinition curDef = CCurrencyDefinition(oneObj);
         if (!curDef.IsValid())
         {
-            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencies must specify and array of valid currency definitions from at least all other chains.");
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. currencies must specify an array of valid currency definitions from at least all other chains.");
         }
         crossChainCurrencies[curDef.GetID()] = curDef;
     }
@@ -2727,13 +2837,18 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
 
     LOCK(cs_main);
     return pblocktree->GenerateAdjustmentTransactions(currencyAdjustments,
+                                                      restitutionConversions,
                                                       crossChainCurrencies,
                                                       crossChainCurrencyStates,
                                                       adjustingDestinations,
                                                       expiryForAllChains,
                                                       offChainTransactions,
                                                       fundedTransactionsToSign,
-                                                      sendTransactions);
+                                                      sendTransactions,
+                                                      currencyReportOnly,
+                                                      excludedBaskets,
+                                                      preservedSupply,
+                                                      disgorgeExcess);
 }
 
 UniValue getaddresstxids(const UniValue& params, bool fHelp)

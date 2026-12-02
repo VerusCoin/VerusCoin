@@ -349,7 +349,9 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-exportdir=<dir>", _("Specify directory to be used when exporting data"));
     strUsage += HelpMessageOpt("-loadblock=<file>", _("Imports blocks from external blk000??.dat file") + " " + _("on startup"));
     strUsage += HelpMessageOpt("-maxorphantx=<n>", strprintf(_("Keep at most <n> unconnectable transactions in memory (default: %u)"), DEFAULT_MAX_ORPHAN_TRANSACTIONS));
-    strUsage += HelpMessageOpt("-mempooltxinputlimit=<n>", _("[DEPRECATED FROM OVERWINTER] Set the maximum number of transparent inputs in a transaction that the mempool will accept (default: 0 = no limit applied)"));
+    //strUsage += HelpMessageOpt("-mempooltxinputlimit=<n>", _("[DEPRECATED FROM OVERWINTER] Set the maximum number of transparent inputs in a transaction that the mempool will accept (default: 0 = no limit applied)"));
+    strUsage += HelpMessageOpt("-maxmempool=<n>", strprintf(_("Megabyte limit to the total size of transactions in the mempool (default: %d, use 0 for unlimited)"), CTxMemPool::DEFAULT_MAX_MEMPOOL_SIZE));
+    strUsage += HelpMessageOpt("-mempoolexpiry=<n>", strprintf(_("Hours after which transactions in the mempool expire, regardless of height expiry (default: %d)"), CTxMemPool::DEFAULT_MEMPOOL_EXPIRY_HOURS));
     strUsage += HelpMessageOpt("-notarydatadir=<dir>", _("Specify data directory for notary chain"));
     strUsage += HelpMessageOpt("-par=<n>", strprintf(_("Set the number of script verification threads (%u to %d, 0 = auto, <0 = leave that many cores free, default: %d)"),
         -(int)boost::thread::hardware_concurrency(), MAX_SCRIPTCHECK_THREADS, DEFAULT_SCRIPTCHECK_THREADS));
@@ -368,7 +370,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-currencyindex", strprintf(_("Maintain a currency balance index for fast reserve currency lookups (default: %u)"), 0));
     strUsage += HelpMessageOpt("-idindex", strprintf(_("Maintain a full identity index, enabling queries to select IDs with addresses, revocation or recovery IDs (default: %u)"), 0));
     strUsage += HelpMessageOpt("-timestampindex", strprintf(_("Maintain a timestamp index for block hashes, used to query blocks hashes by a range of timestamps (default: %u)"), DEFAULT_TIMESTAMPINDEX));
-    if (showDebug)  
+    if (showDebug)
         strUsage += HelpMessageOpt("-txindex", strprintf(_("Maintain a full transaction index, used by the getrawtransaction rpc call (default: %u)"), 1));
     strUsage += HelpMessageOpt("-spentindex", strprintf(_("Maintain a full spent index, used to query the spending txid and input index for an outpoint (default: %u)"), DEFAULT_SPENTINDEX));
     strUsage += HelpMessageGroup(_("Connection options:"));
@@ -479,7 +481,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-logtimestamps", strprintf(_("Prepend debug output with timestamp (default: %u)"), 1));
     if (showDebug)
     {
-        strUsage += HelpMessageOpt("-limitfreerelay=<n>", strprintf("Continuously rate-limit free transactions to <n>*1000 bytes per minute (default: %u)", 15));
+        strUsage += HelpMessageOpt("-limitfreerelay=<n>", strprintf("Continuously rate-limit free transactions to <n>*1000 bytes per minute (default: %u)", 0));
         strUsage += HelpMessageOpt("-relaypriority", strprintf("Require high priority for relaying free or low-fee transactions (default: %u)", 0));
         strUsage += HelpMessageOpt("-maxsigcachesize=<n>", strprintf("Limit size of signature cache to <n> MiB (default: %u)", DEFAULT_MAX_SIG_CACHE_SIZE));
         strUsage += HelpMessageOpt("-maxtipage=<n>", strprintf("Maximum tip age in seconds to consider node in initial block download (default: %u)", DEFAULT_MAX_TIP_AGE));
@@ -497,9 +499,9 @@ std::string HelpMessage(HelpMessageMode mode)
 
     // strUsage += HelpMessageOpt("-shrinkdebugfile", _("Shrink debug.log file on client startup (default: 1 when no -debug)"));
 
-  strUsage += HelpMessageGroup(_("Node relay options:"));
-    strUsage += HelpMessageOpt("-datacarrier", strprintf(_("Relay and mine data carrier transactions (default: %u)"), 1));
-    strUsage += HelpMessageOpt("-datacarriersize", strprintf(_("Maximum size of data in data carrier transactions we relay and mine (default: %u)"), MAX_OP_RETURN_RELAY));
+    // strUsage += HelpMessageGroup(_("Node relay options:"));
+    // strUsage += HelpMessageOpt("-datacarrier", strprintf(_("Relay and mine data carrier transactions (default: %u)"), 1));
+    // strUsage += HelpMessageOpt("-datacarriersize", strprintf(_("Maximum size of data in data carrier transactions we relay and mine (default: %u)"), MAX_OP_RETURN_RELAY));
 
     strUsage += HelpMessageGroup(_("Block creation options:"));
     strUsage += HelpMessageOpt("-blockminsize=<n>", strprintf(_("Set minimum block size in bytes (default: %u)"), 0));
@@ -537,7 +539,7 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-notificationoracle=<i-address>", strprintf(_("VerusID monitored for network alerts, triggers, and signals. Current default is \"%s\" for Verus and the chain ID for PBaaS chains"), PBAAS_DEFAULT_NOTIFICATION_ORACLE.c_str()));
     strUsage += HelpMessageOpt("-powaveragingwindow=<n>", strprintf(_("Set averaging window for PoW difficulty adjustment, in blocks (default: %d)"), CCurrencyDefinition::DEFAULT_AVERAGING_WINDOW));
     strUsage += HelpMessageOpt("-testnet", _("loads PBaaS network in testmode"));
-	
+
     strUsage += HelpMessageGroup(_("RPC server options:"));
     strUsage += HelpMessageOpt("-server", _("Accept command line and JSON-RPC commands"));
     strUsage += HelpMessageOpt("-rest", strprintf(_("Accept public REST requests (default: %u)"), 0));
@@ -551,6 +553,9 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-rpcworkqueue=<n>", strprintf("Set the depth of the work queue to service RPC calls (default: %d)", DEFAULT_HTTP_WORKQUEUE));
         strUsage += HelpMessageOpt("-rpcservertimeout=<n>", strprintf("Timeout during HTTP requests (default: %d)", DEFAULT_HTTP_SERVER_TIMEOUT));
     }
+
+    strUsage += HelpMessageOpt("-rpcmaxcurrencystatereturn=n", strprintf(_("Maximum number of currency states returned from getcurrencystate RPC, default: %ld"), DEFAULT_MAX_CURRENCY_STATE_ENTRIES));
+    strUsage += HelpMessageOpt("-rpcmaxsaplingtreestatereturn=n", strprintf(_("Maximum number of Sapling tree states returned from getsaplingtree RPC, default: %ld"), DEFAULT_SAPLING_TREE_STATE_ENTRIES));
 
     // Disabled until we can lock notes and also tune performance of the prover which by default uses multiple threads
     //strUsage += HelpMessageOpt("-rpcasyncthreads=<n>", strprintf(_("Set the number of threads to service Async RPC calls (default: %d)"), 1));
@@ -833,6 +838,71 @@ bool AppInitNetworking()
     if (!SetupNetworking())
         return InitError("Error: Initializing networking failed");
 
+    return true;
+}
+
+// activation heights are not persisted: a chain already past a time-activated switch must find the switch block again at
+// startup. versions never decrease along a valid chain, so the first block at or above a version is its switch block,
+// and the time rule is checked there
+static bool DiscoverTimeActivatedSolutionVersion(int32_t version, std::string &errorOut)
+{
+    CActivationHeight &actHeight = CConstVerusSolutionVector::activationHeight;
+    auto startIt = actHeight.timeStarts.find(version);
+    if (startIt == actHeight.timeStarts.end() ||
+        CConstVerusSolutionVector::Version(chainActive.LastTip()->nSolution.nSolution()) < version)
+    {
+        return true;    // height-activated only, or not switched yet
+    }
+
+    const uint32_t timeStart = startIt->second;
+    bool isHeightExplicit = false;
+    if (actHeight.GetVersionActivationHeight(version, &isHeightExplicit) <= chainActive.LastTip()->GetHeight())
+    {
+        return true;    // already known
+    }
+
+    if (isHeightExplicit)
+    {
+        errorOut = strprintf("Invalid blockchain - incorrect PBaaS solution at explicitly set height requiring version %d", version);
+        return false;
+    }
+
+    if (chainActive.Height() > 0 &&
+        chainActive[1]->nVersion == CBlock::VERUS_V2 &&
+        CConstVerusSolutionVector::Version(chainActive[1]->nSolution.nSolution()) >= version)
+    {
+        // a chain that launched at or above this version: pin it, and every time-activated version below it, at block 1
+        for (int32_t v = CActivationHeight::SOLUTION_VERUSV8; v <= version; v++)
+        {
+            actHeight.SetActivationHeight(v, 1, true);
+        }
+        return true;
+    }
+
+    uint32_t lo = 1, hi = chainActive.Height();
+    while (lo < hi)
+    {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (CConstVerusSolutionVector::Version(chainActive[mid]->nSolution.nSolution()) >= version)
+        {
+            hi = mid;
+        }
+        else
+        {
+            lo = mid + 1;
+        }
+    }
+    CBlockIndex *pSwitch = chainActive[hi];
+    if (CConstVerusSolutionVector::Version(pSwitch->nSolution.nSolution()) < version ||
+        CConstVerusSolutionVector::Version(pSwitch->pprev->nSolution.nSolution()) >= version ||
+        pSwitch->nTime < timeStart ||
+        !(pSwitch->pprev->nTime < timeStart ||
+          CConstVerusSolutionVector::Version(pSwitch->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7))
+    {
+        errorOut = strprintf("Invalid blockchain - incorrect switchover to PBaaS solution version %d", version);
+        return false;
+    }
+    actHeight.SetActivationHeight(version, pSwitch->GetHeight(), false);
     return true;
 }
 
@@ -1130,7 +1200,7 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
 #endif // ENABLE_WALLET
 
     fIsBareMultisigStd = GetBoolArg("-permitbaremultisig", true);
-    nMaxDatacarrierBytes = GetArg("-datacarriersize", nMaxDatacarrierBytes);
+    // nMaxDatacarrierBytes = GetArg("-datacarriersize", nMaxDatacarrierBytes);
 
     fAlerts = GetBoolArg("-alerts", DEFAULT_ALERTS);
 
@@ -1162,6 +1232,9 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             LogPrintf("Mempool configured to reject transactions with greater than %lld transparent inputs\n", limit);
         }
     }
+
+    RPC_MAX_CURRENCY_STATE_ENTRIES =  GetArg("-rpcmaxcurrencystatereturn", DEFAULT_MAX_CURRENCY_STATE_ENTRIES);
+    RPC_MAX_SAPLING_TREE_STATE_ENTRIES =  GetArg("-rpcmaxsaplingtreestatereturn", DEFAULT_SAPLING_TREE_STATE_ENTRIES);
 
     const vector<string> deployments = GetArgs("-nuparams");
     if (!deployments.empty()) {
@@ -1246,6 +1319,9 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             CConstVerusSolutionVector::activationHeight.SetActivationHeight(CActivationHeight::SOLUTION_VERUSV6, 1, true);
             CConstVerusSolutionVector::activationHeight.SetActivationHeight(CActivationHeight::SOLUTION_VERUSV7, 1, true);
         }
+        // versions that switch on by block time wherever this chain gives them no explicit height
+        CConstVerusSolutionVector::activationHeight.SetActivationTime(CActivationHeight::SOLUTION_VERUSV8, PBAAS_VERSION8_SOLUTION_TIME_START);
+        CConstVerusSolutionVector::activationHeight.SetActivationTime(CActivationHeight::SOLUTION_VERUSV9, PBAAS_VERSION9_SOLUTION_TIME_START);
     }
 
     MAX_OUR_UTXOS_ID_RESCAN = GetArg("-maxourutxosidrescan", MAX_OUR_UTXOS_ID_RESCAN);
@@ -1727,7 +1803,7 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             fReindex = true;
         }
 
-        /* 
+        /*
         pblocktree->ReadFlag("conversionindex", checkval);
         fConversionIndex = GetBoolArg("-conversionindex", checkval);
         if ( checkval != fConversionIndex )
@@ -1888,129 +1964,37 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
                         ConnectedChains.ConfigureEthBridge(true);
                     }
 
-                    bool isHeightExplicit = false;
-
-                    // check and verify solution version, if we are at or past version 8 and it isn't already set
-                    if (CConstVerusSolutionVector::Version(chainActive.LastTip()->nSolution.nSolution()) >= CActivationHeight::SOLUTION_VERUSV8 &&
-                        CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(CActivationHeight::SOLUTION_VERUSV8, &isHeightExplicit) >
-                            chainActive.LastTip()->GetHeight())
+                    for (auto &oneStart : CConstVerusSolutionVector::activationHeight.timeStarts)
                     {
-                        if (isHeightExplicit)
+                        std::string solErr;
+                        if (!DiscoverTimeActivatedSolutionVersion(oneStart.first, solErr))
                         {
-                            return InitError("Invalid blockchain - incorrect PBaaS solution at explicitly set height requiring version 8");
-                        }
-                        // if block 1 is v8, set activation to block 1
-                        if (chainActive.Height() > 0 &&
-                            chainActive[1]->nVersion == CBlock::VERUS_V2 &&
-                            CConstVerusSolutionVector::Version(chainActive[1]->nSolution.nSolution()) >= CActivationHeight::SOLUTION_VERUSV8)
-                        {
-                            CConstVerusSolutionVector::activationHeight.SetActivationHeight(CConstVerusSolutionVector::Version(chainActive[1]->nSolution.nSolution()), 1, true);
-                        }
-                        else
-                        {
-                            uint32_t lowerBound = 1;
-                            uint32_t upperBound = chainActive.Height();
-                            uint32_t bracketLow = lowerBound;
-                            uint32_t bracketHigh = upperBound;
-                            CBlockIndex *pCheckIndex;
-                            uint32_t midBlock = lowerBound;
-
-                            do
-                            {
-                                midBlock = bracketLow + (((bracketHigh - bracketLow) == 1 && midBlock != bracketHigh) ? 1 : ((bracketHigh - bracketLow) >> 1));
-                                pCheckIndex = chainActive[midBlock];
-                                if (pCheckIndex->nTime < PBAAS_VERSION8_SOLUTION_TIME_START)
-                                {
-                                    bracketLow = midBlock;
-                                }
-                                else if (pCheckIndex->pprev->nTime < PBAAS_VERSION8_SOLUTION_TIME_START)
-                                {
-                                    // found it
-                                    break;
-                                }
-                                else
-                                {
-                                    bracketHigh = midBlock;
-                                }
-                            } while (bracketHigh != bracketLow &&
-                                     midBlock != lowerBound &&
-                                     midBlock != upperBound &&
-                                     !(pCheckIndex->nTime >= PBAAS_VERSION8_SOLUTION_TIME_START &&
-                                       pCheckIndex->pprev->nTime < PBAAS_VERSION8_SOLUTION_TIME_START));
-
-                            // now, we have the best candidate for time in pCheckIndex, and if it's not where things switch over,
-                            // then this has improperly switched over
-                            if (pCheckIndex->nTime < PBAAS_VERSION8_SOLUTION_TIME_START || pCheckIndex->pprev->nTime >= PBAAS_VERSION8_SOLUTION_TIME_START)
-                            {
-                                return InitError("Invalid blockchain - incorrect switchover to PBaaS solution version 8");
-                            }
-
-                            if (CConstVerusSolutionVector::Version(pCheckIndex->nSolution.nSolution()) != CActivationHeight::SOLUTION_VERUSV8 ||
-                                CConstVerusSolutionVector::Version(pCheckIndex->pprev->nSolution.nSolution()) == CActivationHeight::SOLUTION_VERUSV8)
-                            {
-                                // if we haven't switched because of not yet being at v7 solution, bisect to find the switch point
-                                if (CConstVerusSolutionVector::Version(pCheckIndex->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7)
-                                {
-                                    lowerBound = pCheckIndex->GetHeight();
-                                    bracketLow = lowerBound;
-                                    bracketHigh = upperBound;
-
-                                    do
-                                    {
-                                        midBlock = bracketLow + (((bracketHigh - bracketLow) == 1 && midBlock != bracketHigh) ? 1 : ((bracketHigh - bracketLow) >> 1));
-                                        pCheckIndex = chainActive[midBlock];
-                                        if (CConstVerusSolutionVector::Version(pCheckIndex->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV8)
-                                        {
-                                            bracketLow = midBlock;
-                                        }
-                                        else if (CConstVerusSolutionVector::Version(pCheckIndex->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV8)
-                                        {
-                                            // found it
-                                            break;
-                                        }
-                                        else
-                                        {
-                                            bracketHigh = midBlock;
-                                        }
-                                    } while (bracketHigh != bracketLow &&
-                                             midBlock != lowerBound &&
-                                             midBlock != upperBound &&
-                                             !(CConstVerusSolutionVector::Version(pCheckIndex->nSolution.nSolution()) >= CActivationHeight::SOLUTION_VERUSV8 &&
-                                               CConstVerusSolutionVector::Version(pCheckIndex->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV8));
-
-                                    if (CConstVerusSolutionVector::Version(pCheckIndex->pprev->nSolution.nSolution()) >= CActivationHeight::SOLUTION_VERUSV7)
-                                    {
-                                        return InitError("Invalid blockchain, incorrect switchover to PBaaS solution version 8 from version 7");
-                                    }
-                                }
-                                else
-                                {
-                                    return InitError("Invalid blockchain, incorrect switchover to PBaaS solution version 8");
-                                }
-                            }
-
-                            CConstVerusSolutionVector::activationHeight.SetActivationHeight(CActivationHeight::SOLUTION_VERUSV8, midBlock, false);
+                            return InitError(solErr);
                         }
                     }
+
                     ConnectedChains.CheckOracleUpgrades();
                 }
 
                 CChainNotarizationData cnd;
-                if (ConnectedChains.FirstNotaryChain().IsValid())
+                CRPCChainData notaryChain = ConnectedChains.FirstNotaryChain();
+                if (notaryChain.IsValid())
                 {
-                    uint160 notaryChainID = ConnectedChains.FirstNotaryChain().GetID();
+                    uint160 notaryChainID = notaryChain.GetID();
                     CNotarySystemInfo &notarySystem = ConnectedChains.notarySystems[notaryChainID];
                     LOCK(cs_main);
-                    if (GetNotarizationData(notaryChainID, cnd) &&
-                        cnd.IsConfirmed() &&
-                        cnd.vtx[cnd.lastConfirmed].second.proofRoots.count(notaryChainID) &&
-                        (!notarySystem.lastConfirmedNotarization.IsValid() ||
-                        !notarySystem.lastConfirmedNotarization.proofRoots.count(notaryChainID) ||
-                        notarySystem.lastConfirmedNotarization.proofRoots[notaryChainID].rootHeight <
-                            cnd.vtx[cnd.lastConfirmed].second.proofRoots[notaryChainID].rootHeight))
+                    if (GetNotarizationData(notaryChainID, cnd))
                     {
-
-                        ConnectedChains.notarySystems[ConnectedChains.FirstNotaryChain().GetID()].lastConfirmedNotarization = cnd.vtx[cnd.lastConfirmed].second;
+                        if (cnd.IsConfirmed() &&
+                            cnd.vtx[cnd.lastConfirmed].second.proofRoots.count(notaryChainID) &&
+                            (!notarySystem.lastConfirmedNotarization.IsValid() ||
+                            !notarySystem.lastConfirmedNotarization.proofRoots.count(notaryChainID) ||
+                            notarySystem.lastConfirmedNotarization.proofRoots[notaryChainID].rootHeight <
+                                cnd.vtx[cnd.lastConfirmed].second.proofRoots[notaryChainID].rootHeight))
+                        {
+                            LOCK(ConnectedChains.cs_mergemining);
+                            ConnectedChains.notarySystems[notaryChainID].lastConfirmedNotarization = cnd.vtx[cnd.lastConfirmed].second;
+                        }
                     }
                 }
 
@@ -2288,8 +2272,9 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
             }
             else
             {
-                CKeyID keyID = boost::get<CKeyID>(addr);
-                minerAddressInLocalWallet = pwalletMain->HaveKey(keyID);
+                // only a key address can be in the local wallet; a script address falls through to the -minetolocalwallet check
+                minerAddressInLocalWallet = addr.which() == COptCCParams::ADDRTYPE_PKH &&
+                                            pwalletMain->HaveKey(boost::get<CKeyID>(addr));
             }
         }
         if (GetBoolArg("-minetolocalwallet", true) && !minerAddressInLocalWallet) {
@@ -2347,6 +2332,10 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
         BOOST_FOREACH(const std::string& strFile, GetArgs("-loadblock"))
             vImportFiles.push_back(strFile);
     }
+
+    if (!CheckDiskSpace())
+        return false;
+
     threadGroup.create_thread(boost::bind(&ThreadImport, vImportFiles));
 
     // Wait for genesis block to be processed
@@ -2366,9 +2355,6 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
     }
 
     // ********************************************************* Step 11: start node
-
-    if (!CheckDiskSpace())
-        return false;
 
     if (!strErrors.str().empty())
         return InitError(strErrors.str());

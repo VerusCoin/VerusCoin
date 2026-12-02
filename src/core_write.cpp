@@ -137,9 +137,9 @@ string EncodeHexBlk(const CBlock& tx)
 UniValue ValueFromAmount(const CAmount& amount)
 {
     bool sign = amount < 0;
-    int64_t n_abs = (sign ? -amount : amount);
-    int64_t quotient = n_abs / COIN;
-    int64_t remainder = n_abs % COIN;
+    uint64_t n_abs = sign ? (~(uint64_t)amount + 1) : (uint64_t)amount;    // two's complement, defined for INT64_MIN
+    uint64_t quotient = n_abs / COIN;
+    uint64_t remainder = n_abs % COIN;
     return UniValue(UniValue::VNUM,
             strprintf("%s%d.%08d", sign ? "-" : "", quotient, remainder));
 }
@@ -522,7 +522,7 @@ CAmount CCurrencyState::ReserveToNativeRaw(CAmount reserveAmount, const cpp_dec_
     return -1;
 }
 
-CAmount CCurrencyState::ReserveToNativeRaw(CAmount reserveAmount, CAmount exchangeRate, bool promoteExchangeRate)
+CAmount CCurrencyState::ReserveToNativeRaw(CAmount reserveAmount, CAmount exchangeRate, bool promoteExchangeRate, bool legacyOverflowWrap)
 {
     //return ReserveToNativeRaw(reserveAmount, cpp_dec_float_50(std::to_string(exchangeRate)));
 
@@ -541,10 +541,16 @@ CAmount CCurrencyState::ReserveToNativeRaw(CAmount reserveAmount, CAmount exchan
         bigRetVal = (exchangeRate != bigZero ? (bigAmount * bigSatoshi) / exchangeRate : bigZero);
     }
 
-    int64_t retVal = bigRetVal.GetLow64();
-    if ((bigRetVal - retVal) == 0)
+    static const arith_uint256 bigInt64Max((uint64_t)INT64_MAX);
+    if (bigRetVal <= bigInt64Max)
     {
-        return retVal;
+        return (int64_t)bigRetVal.GetLow64();
+    }
+    else if (legacyOverflowWrap)
+    {
+        // pre-window history: a result below 2^64 came back through GetLow64() and wrapped negative
+        int64_t retVal = bigRetVal.GetLow64();
+        return (bigRetVal - retVal) == 0 ? retVal : -1;
     }
     else
     {
@@ -599,9 +605,9 @@ CAmount CCurrencyState::ReserveToNativeRaw(const CCurrencyValueMap &reserveAmoun
     return nativeOut;
 }
 
-CAmount CCurrencyState::ReserveToNative(CAmount reserveAmount, int32_t reserveIndex, bool promoteExchangeRate) const
+CAmount CCurrencyState::ReserveToNative(CAmount reserveAmount, int32_t reserveIndex, bool promoteExchangeRate, bool legacyOverflowWrap) const
 {
-    return ReserveToNativeRaw(reserveAmount, PriceInReserve(reserveIndex), promoteExchangeRate);
+    return ReserveToNativeRaw(reserveAmount, PriceInReserve(reserveIndex), promoteExchangeRate, legacyOverflowWrap);
 }
 
 CAmount CCurrencyState::NativeToReserveRaw(CAmount nativeAmount, const cpp_dec_float_50 &price)
@@ -617,7 +623,7 @@ CAmount CCurrencyState::NativeToReserveRaw(CAmount nativeAmount, const cpp_dec_f
     return -1;
 }
 
-CAmount CCurrencyState::NativeToReserveRaw(CAmount nativeAmount, CAmount exchangeRate, bool promoteExchangeRate)
+CAmount CCurrencyState::NativeToReserveRaw(CAmount nativeAmount, CAmount exchangeRate, bool promoteExchangeRate, bool legacyOverflowWrap)
 {
     static arith_uint256 bigSatoshi(SATOSHIDEN);
     arith_uint256 bigAmount(nativeAmount);
@@ -633,10 +639,16 @@ CAmount CCurrencyState::NativeToReserveRaw(CAmount nativeAmount, CAmount exchang
         bigReserves = (bigAmount * exchangeRate) / bigSatoshi;
     }
 
-    int64_t retVal = bigReserves.GetLow64();
-    if ((bigReserves - retVal) == 0)
+    static const arith_uint256 bigInt64Max((uint64_t)INT64_MAX);
+    if (bigReserves <= bigInt64Max)
     {
-        return retVal;
+        return (int64_t)bigReserves.GetLow64();
+    }
+    else if (legacyOverflowWrap)
+    {
+        // pre-window history: a result below 2^64 came back through GetLow64() and wrapped negative
+        int64_t retVal = bigReserves.GetLow64();
+        return (bigReserves - retVal) == 0 ? retVal : -1;
     }
     else
     {
@@ -667,10 +679,10 @@ CAmount CCurrencyState::NativeGasToReserveRaw(CAmount nativeAmount, CAmount exch
         bigReserves = (bigAmount * exchangeRate) / bigSatoshiX1000;
     }
 
-    int64_t retVal = bigReserves.GetLow64();
-    if ((bigReserves - retVal) == 0)
+    static const arith_uint256 bigInt64Max((uint64_t)INT64_MAX);
+    if (bigReserves <= bigInt64Max)
     {
-        return retVal;
+        return (int64_t)bigReserves.GetLow64();
     }
     else
     {
@@ -679,9 +691,9 @@ CAmount CCurrencyState::NativeGasToReserveRaw(CAmount nativeAmount, CAmount exch
     }
 }
 
-CAmount CCurrencyState::NativeToReserve(CAmount nativeAmount, int32_t reserveIndex, bool promoteExchangeRate) const
+CAmount CCurrencyState::NativeToReserve(CAmount nativeAmount, int32_t reserveIndex, bool promoteExchangeRate, bool legacyOverflowWrap) const
 {
-    return NativeToReserveRaw(nativeAmount, PriceInReserve(reserveIndex), promoteExchangeRate);
+    return NativeToReserveRaw(nativeAmount, PriceInReserve(reserveIndex), promoteExchangeRate, legacyOverflowWrap);
 }
 
 CCurrencyValueMap CCurrencyState::NativeToReserveRaw(const std::vector<CAmount> &nativeAmount, const std::vector<CAmount> &exchangeRates) const
@@ -960,6 +972,7 @@ UniValue CTransferDestination::ToUniValue() const
 {
     UniValue destVal = UniValue(UniValue::VOBJ);
     uint8_t newType = type;
+    size_t dSize = destination.size();
 
     switch (TypeNoFlags())
     {
@@ -972,23 +985,23 @@ UniValue CTransferDestination::ToUniValue() const
         }
 
         case CTransferDestination::DEST_PKH:
-            destVal.push_back(Pair("address", EncodeDestination(CKeyID(uint160(destination)))));
+            destVal.push_back(Pair("address", dSize != 20 ? ("invaliddest:" + (dSize ? HexBytes(&destination[0], dSize) : "")) : EncodeDestination(CKeyID(uint160(destination)))));
             break;
 
         case CTransferDestination::DEST_SH:
-            destVal.push_back(Pair("address", EncodeDestination(CScriptID(uint160(destination)))));
+            destVal.push_back(Pair("address", dSize != 20 ? ("invaliddest:" + (dSize ? HexBytes(&destination[0], dSize) : "")) : EncodeDestination(CScriptID(uint160(destination)))));
             break;
 
         case CTransferDestination::DEST_ID:
-            destVal.push_back(Pair("address", EncodeDestination(CIdentityID(uint160(destination)))));
+            destVal.push_back(Pair("address", dSize != 20 ? ("invaliddest:" + (dSize ? HexBytes(&destination[0], dSize) : "")) : EncodeDestination(CIdentityID(uint160(destination)))));
             break;
 
         case CTransferDestination::DEST_QUANTUM:
-            destVal.push_back(Pair("address", EncodeDestination(CQuantumID(uint160(destination)))));
+            destVal.push_back(Pair("address", dSize != 20 ? ("invaliddest:" + (dSize ? HexBytes(&destination[0], dSize) : "")) : EncodeDestination(CQuantumID(uint160(destination)))));
             break;
 
         case CTransferDestination::DEST_ETH:
-            destVal.push_back(Pair("address", EncodeEthDestination(uint160(destination))));
+            destVal.push_back(Pair("address", dSize != 20 ? ("invaliddest:" + (dSize ? HexBytes(&destination[0], dSize) : "")) : EncodeEthDestination(uint160(destination))));
             break;
 
         case CTransferDestination::DEST_ETHNFT:
@@ -996,32 +1009,39 @@ UniValue CTransferDestination::ToUniValue() const
             CETHNFTAddress oneAddr;
             bool success = false;
             ::FromVector(destination, oneAddr, &success);
-            destVal.push_back(Pair("address", success ? oneAddr.ToUniValue() : UniValue(UniValue::VOBJ)));
+            destVal.push_back(Pair("address", (success && (::AsVector(oneAddr) == destination)) ? oneAddr.ToUniValue() : UniValue(UniValue::VOBJ)));
             break;
         }
 
         case CTransferDestination::DEST_FULLID:
-            destVal.push_back(Pair("identity", CIdentity(destination).ToUniValue()));
-            destVal.push_back(Pair("serializeddata", HexBytes(&(destination[0]), destination.size())));
+        {
+            CIdentity _curIdentity(destination);
+            destVal.push_back(Pair("identity", _curIdentity.IsValid() ? _curIdentity.ToUniValue() : "invalid:"));
+            destVal.push_back(Pair("serializeddata", (dSize ? HexBytes(&destination[0], dSize) : "")));
             break;
+        }
 
         case CTransferDestination::DEST_REGISTERCURRENCY:
         {
-            destVal.push_back(Pair("currency", CCurrencyDefinition(destination).ToUniValue()));
-            destVal.push_back(Pair("serializeddata", HexBytes(&(destination[0]), destination.size())));
+            CCurrencyDefinition _curDef(destination);
+            destVal.push_back(Pair("currency", _curDef.IsValid() ? _curDef.ToUniValue() : "invalid"));
+            destVal.push_back(Pair("serializeddata", (dSize ? HexBytes(&destination[0], dSize) : "")));
             break;
         }
 
         case CTransferDestination::DEST_RAW:
-            destVal.push_back(Pair("address", HexBytes(&(destination[0]),destination.size())));
+            destVal.push_back(Pair("address", (dSize ? HexBytes(&destination[0], dSize) : "")));
             break;
 
         case CTransferDestination::DEST_NESTEDTRANSFER:
-            destVal.push_back(Pair("nestedtransfer", CReserveTransfer(destination).ToUniValue()));
+        {
+            CReserveTransfer _curTransfer(destination);
+            destVal.push_back(Pair("nestedtransfer", _curTransfer.IsValid() ? _curTransfer.ToUniValue() : "invalid:" + (dSize ? HexBytes(&destination[0], dSize) : "")));
             break;
+        }
 
         default:
-            destVal.push_back(Pair("undefined", ""));
+            destVal.push_back(Pair("undefined", (dSize ? HexBytes(&destination[0], dSize) : "")));
             break;
     }
     if ((type & FLAG_DEST_AUX))
@@ -1060,6 +1080,7 @@ UniValue CTransferDestination::ToUniValue() const
         }
         destVal.push_back(Pair("gateway", EncodeDestination(CIdentityID(gatewayID))));
         destVal.push_back(Pair("fees", ValueFromAmount(fees)));
+        destVal.push_back(Pair("gatewaycode", EncodeDestination(CIdentityID(gatewayCode))));
     }
     destVal.push_back(Pair("type", newType));
     return destVal;
@@ -1069,7 +1090,7 @@ UniValue CReserveTransfer::ToUniValue() const
 {
     UniValue ret(((CTokenOutput *)this)->ToUniValue());
 
-    ret.push_back(Pair("flags", (int32_t)flags));
+    ret.push_back(Pair("flags", (int64_t)flags));
 
     if (IsCrossSystem())
     {
@@ -1136,6 +1157,7 @@ UniValue CCrossChainExport::ToUniValue() const
     else
     {
         obj.push_back(Pair("issupplemental", true));
+        obj.push_back(Pair("sourcesystemid", EncodeDestination(CIdentityID(sourceSystemID))));
     }
     UniValue transfers(UniValue::VARR);
     for (auto &oneTransfer : reserveTransfers)
@@ -1177,7 +1199,7 @@ UniValue CUTXORef::ToUniValue() const
 CUTXORef::CUTXORef(const UniValue &uni)
 {
     hash = uint256S(uni_get_str(find_value(uni, "txid")));
-    n = uni_get_int(find_value(uni, "voutnum"));
+    n = (uint32_t)uni_get_int64(find_value(uni, "voutnum"));
 }
 
 CPBaaSEvidenceRef::CPBaaSEvidenceRef(const UniValue &uni) :
@@ -1261,7 +1283,7 @@ UniValue CURLRef::ToUniValue() const
 {
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("version", (int64_t)version);
-    obj.pushKV("flags", (int64_t)version);
+    obj.pushKV("flags", (int64_t)flags);
     obj.pushKV("datahash", dataHash.GetHex());
     obj.pushKV("url", url);
     return obj;
@@ -1656,8 +1678,11 @@ template <typename Stream> UniValue CIdentity::VDXFDataToUniValue(Stream &ss, bo
             ss >> VARINT(version);
             ss >> COMPACTSIZE(objSize);
             ss >> stringVal;
-            objectUni = UniValue(UniValue::VOBJ);
-            objectUni.pushKV(EncodeDestination(CIdentityID(checkVal)), stringVal);
+            if (IsValidUTF8String(stringVal))
+            {
+                objectUni = UniValue(UniValue::VOBJ);
+                objectUni.pushKV(EncodeDestination(CIdentityID(checkVal)), stringVal);
+            }
         }
         else if (checkVal == CVDXF_Data::DataByteVectorKey())
         {
@@ -1894,8 +1919,10 @@ CStakeParams::CStakeParams(const std::vector<std::vector<unsigned char>> &vData)
     {
         ::FromVector(vData[1], *this);
     }
-    else if (vData[0].size() == 1 &&
-        vData[0][0] == OPRETTYPE_STAKEPARAMS && vData[1].size() <= 4 &&
+    else if (vData.size() >= 4 &&
+        vData[0].size() == 1 &&
+        vData[0][0] == OPRETTYPE_STAKEPARAMS &&
+        vData[1].size() <= 4 &&
         vData[2].size() <= 4 &&
         vData[3].size() == sizeof(prevHash) &&
         (vData.size() == STAKE_MINPARAMS || (vData.size() == STAKE_MAXPARAMS && vData[4].size() == 33)))
@@ -1903,11 +1930,11 @@ CStakeParams::CStakeParams(const std::vector<std::vector<unsigned char>> &vData)
         version = VERSION_ORIGINAL;
         for (int i = 0, size = vData[1].size(); i < size; i++)
         {
-            srcHeight = srcHeight | vData[1][i] << (8 * i);
+            srcHeight = srcHeight | (uint32_t)vData[1][i] << (8 * i);
         }
         for (int i = 0, size = vData[2].size(); i < size; i++)
         {
-            blkHeight = blkHeight | vData[2][i] << (8 * i);
+            blkHeight = blkHeight | (uint32_t)vData[2][i] << (8 * i);
         }
 
         prevHash = uint256(vData[3]);

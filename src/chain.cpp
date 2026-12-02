@@ -7,6 +7,9 @@
 
 using namespace std;
 
+// as part of syncing to a new chain, block 1 as a new candidate is evaluated under the rules of its nTime
+thread_local uint32_t PBAAS_BLOCK1_TIME_CANDIDATE = 0;
+
 /**
  * CChain implementation
  */
@@ -72,6 +75,9 @@ uint256 CBlockIndex::GetVerusEntropyHashComponent() const
     }
     return GetBlockHash();
 }
+
+CBlock1TimeScope::CBlock1TimeScope(uint32_t block1Time) : prev(PBAAS_BLOCK1_TIME_CANDIDATE) { if (block1Time) PBAAS_BLOCK1_TIME_CANDIDATE = block1Time; }
+CBlock1TimeScope::~CBlock1TimeScope() { PBAAS_BLOCK1_TIME_CANDIDATE = prev; }
 
 uint256 CChain::CombineForPastHash(const uint256 &firstComponent, const uint256 &secondComponent)
 {
@@ -184,6 +190,18 @@ uint256 CChain::GetVerusEntropyHash(int forHeight, int *pPOSheight, int *pPOWhei
 
     return hashWriter.GetHash();
 }
+
+uint32_t CChain::ChainTimeAtOrBefore(uint32_t height) const
+{
+    CBlockIndex *pIndex = ChainIndexAtOrBefore(height);
+    if (!pIndex || pIndex->GetHeight() < 1)
+    {
+        if (PBAAS_BLOCK1_TIME_CANDIDATE) return PBAAS_BLOCK1_TIME_CANDIDATE;
+        if (Height() >= 1) return (*this)[1]->nTime;
+    }
+    return pIndex ? pIndex->nTime : 0;
+}
+
 
 CBlockLocator CChain::GetLocator(const CBlockIndex *pindex) const {
     int nStep = 1;
@@ -313,6 +331,7 @@ CChainPower::CChainPower(CBlockIndex *pblockIndex)
      nHeight = pblockIndex->GetHeight();
      chainStake = arith_uint256(0);
      chainWork = arith_uint256(0);
+     stakeWeighted = pblockIndex->IsStakeWeightedPower();
 }
 
 CChainPower::CChainPower(CBlockIndex *pblockIndex, const arith_uint256 &stake, const arith_uint256 &work)
@@ -320,39 +339,47 @@ CChainPower::CChainPower(CBlockIndex *pblockIndex, const arith_uint256 &stake, c
      nHeight = pblockIndex->GetHeight();
      chainStake = stake;
      chainWork = work;
+     stakeWeighted = pblockIndex->IsStakeWeightedPower();
+}
+
+// orders two chain powers: negative when p1 is weaker, zero when equal, positive when stronger
+// - one side from a solution version 9 chain and the other not: the version 9 side is stronger; a version 9 block
+//   exists only after the switch, and a version 8 chain extended past the switch is invalid
+// - both version 9: work and stake each normalized to 64 bits of precision and summed
+// - otherwise the historical form, unchanged, which notarization comparisons on expanded compact powers also use
+int CChainPower::Compare(const CChainPower &p1, const CChainPower &p2)
+{
+    if (p1.stakeWeighted != p2.stakeWeighted)
+    {
+        return p1.stakeWeighted ? 1 : -1;
+    }
+
+    arith_uint256 bigZero = arith_uint256(0);
+    arith_uint256 stake1 = p1.chainStake, stake2 = p2.chainStake;
+
+    arith_uint256 workDivisor = p1.chainWork > p2.chainWork ? p1.chainWork : (p2.chainWork != bigZero ? p2.chainWork : 1);
+    arith_uint256 stakeDivisor = stake1 > stake2 ? stake1 : (stake2 != bigZero ? stake2 : 1);
+
+    // 64 bits of precision for the stake-weighted class, the historical 16 for everything else
+    unsigned int precision = p1.stakeWeighted ? 64 : 16;
+    arith_uint256 power1 = (p1.chainWork << precision) / workDivisor + (stake1 << precision) / stakeDivisor;
+    arith_uint256 power2 = (p2.chainWork << precision) / workDivisor + (stake2 << precision) / stakeDivisor;
+    return power1 < power2 ? -1 : (power1 == power2 ? 0 : 1);
 }
 
 bool operator==(const CChainPower &p1, const CChainPower &p2)
 {
-    arith_uint256 bigZero = arith_uint256(0);
-    arith_uint256 workDivisor = p1.chainWork > p2.chainWork ? p1.chainWork : (p2.chainWork != bigZero ? p2.chainWork : 1);
-    arith_uint256 stakeDivisor = p1.chainStake > p2.chainStake ? p1.chainStake : (p2.chainStake != bigZero ? p2.chainStake : 1);
-
-    // use up 16 bits for precision
-    return ((p1.chainWork << 16) / workDivisor + (p1.chainStake << 16) / stakeDivisor) ==
-            ((p2.chainWork << 16) / workDivisor + (p2.chainStake << 16) / stakeDivisor);
+    return CChainPower::Compare(p1, p2) == 0;
 }
 
 bool operator<(const CChainPower &p1, const CChainPower &p2)
 {
-    arith_uint256 bigZero = arith_uint256(0);
-    arith_uint256 workDivisor = p1.chainWork > p2.chainWork ? p1.chainWork : (p2.chainWork != bigZero ? p2.chainWork : 1);
-    arith_uint256 stakeDivisor = p1.chainStake > p2.chainStake ? p1.chainStake : (p2.chainStake != bigZero ? p2.chainStake : 1);
-
-    // use up 16 bits for precision
-    return ((p1.chainWork << 16) / workDivisor + (p1.chainStake << 16) / stakeDivisor) <
-            ((p2.chainWork << 16) / workDivisor + (p2.chainStake << 16) / stakeDivisor);
+    return CChainPower::Compare(p1, p2) < 0;
 }
 
 bool operator<=(const CChainPower &p1, const CChainPower &p2)
 {
-    arith_uint256 bigZero = arith_uint256(0);
-    arith_uint256 workDivisor = p1.chainWork > p2.chainWork ? p1.chainWork : (p2.chainWork != bigZero ? p2.chainWork : 1);
-    arith_uint256 stakeDivisor = p1.chainStake > p2.chainStake ? p1.chainStake : (p2.chainStake != bigZero ? p2.chainStake : 1);
-
-    // use up 16 bits for precision
-    return ((p1.chainWork << 16) / workDivisor + (p1.chainStake << 16) / stakeDivisor) <=
-            ((p2.chainWork << 16) / workDivisor + (p2.chainStake << 16) / stakeDivisor);
+    return CChainPower::Compare(p1, p2) <= 0;
 }
 
 CChainPower CChainPower::ExpandCompactPower(uint256 compactPower, uint32_t height)

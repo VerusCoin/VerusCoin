@@ -533,8 +533,39 @@ public:
 
     bool IsValid() const
     {
-        return version >= VERSION_FIRST && version <= VERSION_LAST &&
+        bool retVal = version >= VERSION_FIRST && version <= VERSION_LAST &&
                ((!vtx.size() && !forks.size()) || (vtx.size() && forks.size()));
+
+        if (lastConfirmed < -1 || lastConfirmed >= (int32_t)vtx.size())
+        {
+            retVal = false;
+        }
+        if (bestChain < -1 || bestChain >= (int32_t)forks.size())
+        {
+            retVal = false;
+        }
+        for (auto &oneFork : forks)
+        {
+            if (!oneFork.size())
+            {
+                retVal = false;
+            }
+            else
+            {
+                if (IsConfirmed() && oneFork[0] != lastConfirmed)
+                {
+                    retVal = false;
+                }
+                for (auto idx : oneFork)
+                {
+                    if (idx < 0 || idx >= (int32_t)vtx.size())
+                    {
+                        retVal = false;
+                    }
+                }
+            }
+        }
+        return retVal;
     }
 
     bool IsConfirmed() const
@@ -569,7 +600,7 @@ public:
 };
 
 std::vector<CNodeData> GetGoodNodes(int maxNum=CCurrencyDefinition::MAX_STARTUP_NODES);
-std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> GetLastConfirmedNotarization(uint160 curID, uint32_t height);
+std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> GetLastConfirmedNotarization(uint160 curID, uint32_t height, bool chainOnly=false);
 std::tuple<uint32_t, CTransaction, CUTXORef, CPBaaSNotarization> GetPriorReferencedNotarization(const CTransaction &tx,
                                                                                                 int32_t notarizationOut,
                                                                                                 const CPBaaSNotarization &notarization);
@@ -595,6 +626,7 @@ std::vector<__uint128_t> GetBlockCommitments(uint32_t lastNotarizationHeight, ui
 CProofRoot IsValidChallengeEvidence(const CCurrencyDefinition &externalSystem,
                                     const CProofRoot &defaultProofRoot,
                                     const CNotaryEvidence &e,
+                                    const CUTXORef &finalizedOutput,
                                     const uint256 &entropyHash,
                                     bool &invalidates,
                                     CProofRoot &challengeStartRoot,

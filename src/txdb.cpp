@@ -56,7 +56,7 @@ static const char DB_LAST_BLOCK = 'l';
 CCoinsViewDB::CCoinsViewDB(std::string dbName, size_t nCacheSize, bool fMemory, bool fWipe) : db(GetDataDir() / dbName, nCacheSize, fMemory, fWipe) {
 }
 
-CCoinsViewDB::CCoinsViewDB(size_t nCacheSize, bool fMemory, bool fWipe) : db(GetDataDir() / "chainstate", nCacheSize, fMemory, fWipe) 
+CCoinsViewDB::CCoinsViewDB(size_t nCacheSize, bool fMemory, bool fWipe) : db(GetDataDir() / "chainstate", nCacheSize, fMemory, fWipe)
 {
 }
 
@@ -118,7 +118,7 @@ uint256 CCoinsViewDB::GetBestBlock() const {
 
 uint256 CCoinsViewDB::GetBestAnchor(ShieldedType type) const {
     uint256 hashBestAnchor;
-    
+
     switch (type) {
         case SPROUT:
             if (!db.Read(DB_BEST_SPROUT_ANCHOR, hashBestAnchor))
@@ -450,12 +450,12 @@ bool CBlockTreeDB::UpdateAddressReserveBalance(const std::vector<CAddressReserve
 }
 
 bool CBlockTreeDB::ReadAddressReserveBalance(
-    uint160 addressHash, 
-    int type, 
+    uint160 addressHash,
+    int type,
     std::map<uint160, CAddressReserveBalanceValue> &balanceMap)
 {
     boost::scoped_ptr<CDBIterator> pcursor(NewIterator());
-    
+
     // Seek to the first entry for this address
     CAddressReserveBalanceKey seekKey(type, addressHash, uint160());
     pcursor->Seek(make_pair(DB_ADDRESSRESERVEBALANCE, seekKey));
@@ -469,8 +469,8 @@ bool CBlockTreeDB::ReadAddressReserveBalance(
             CAddressReserveBalanceKey key = keyObj.second;
 
             // Check if we're still on the correct address
-            if (chType == DB_ADDRESSRESERVEBALANCE && 
-                key.type == type && 
+            if (chType == DB_ADDRESSRESERVEBALANCE &&
+                key.type == type &&
                 key.hashBytes == addressHash) {
                 try {
                     CAddressReserveBalanceValue value;
@@ -733,13 +733,18 @@ CAmount GetMinRelayFeeForOutputs(const std::vector<SendManyRecipient> &tOutputs,
 //
 //
 UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &currencyAdjustments,
+                                                      const CCurrencyValueMap &restitutionConversionRates,
                                                       const std::map<uint160,CCurrencyDefinition> &crossChainCurrencies,
                                                       const std::map<uint160,CCoinbaseCurrencyState> &crossChainCurrencyStates,
                                                       const std::map<uint160,CTxDestination> &_adjustingDestinations,
                                                       const std::map<uint160,uint32_t> &expiryForAllChains,
                                                       const std::vector<CMutableTransaction> &unfundedTransactionsFromOtherChains,
                                                       const std::vector<CMutableTransaction> &fundedTransactionsForSigning,
-                                                      bool sendFullySignedTransactions)
+                                                      bool sendFullySignedTransactions,
+                                                      bool outputCurrencyStatesOnly,
+                                                      const std::set<uint160> &excludedBaskets,
+                                                      const std::map<uint160, CAmount> &preservedSupply,
+                                                      const std::map<uint160, CCurrencyValueMap> &disgorgeExcess)
 {
     boost::scoped_ptr<CDBIterator> iter(NewIterator());
 
@@ -761,7 +766,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
     // all transactions made for all chains, including the fees in native currency needed
     std::multimap<uint160,std::pair<CMutableTransaction,CCurrencyValueMap>> transactionsAndFeesNeeded;
 
-    if (!expiryForAllChains.count(ASSETCHAINS_CHAINID) || expiryForAllChains.size() < 4)
+    if (!outputCurrencyStatesOnly && (!expiryForAllChains.count(ASSETCHAINS_CHAINID) || expiryForAllChains.size() < 4))
     {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction expiration height for all chains must be represented in an adjustment operation");
     }
@@ -786,7 +791,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
 
     CCurrencyValueMap totalReductionsThisChain;
 
-    if (!currencyAdjustments.valueMap.size())
+    if (!currencyAdjustments.valueMap.size() && !outputCurrencyStatesOnly)
     {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Valid set of adjustments required");
     }
@@ -796,7 +801,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
     std::set<uint160> converters;
     GetCurrencyDefinitions(ASSETCHAINS_CHAINID,
                            chains,
-                           CCurrencyDefinition::EQueryOptions::QUERY_LAUNCHSTATE_CONFIRM,
+                           CCurrencyDefinition::EQueryOptions::QUERY_NULL,
                            CCurrencyDefinition::EQueryOptions::QUERY_SYSTEMTYPE_LOCAL,
                            converters);
 
@@ -814,22 +819,37 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
     }
     // add all currencies we retrieved as well
 
+    std::map<uint160, CCurrencyDefinition> knownDefinitions;
+
     // find all currencies with either the original currencies or derivatives
     for (auto &oneCurrency : chains)
     {
+        knownDefinitions[oneCurrency.second.GetID()] = oneCurrency.second;
+
         CCoinbaseCurrencyState currencyState;
         CCurrencyValueMap adjustments;
+        uint160 curID = oneCurrency.second.GetID();
 
         if (!oneCurrency.second.IsFractional())
         {
-            adjustments.valueMap[oneCurrency.second.GetID()] = currencyAdjustments.valueMap.find(oneCurrency.second.GetID())->second;
+            auto f = currencyAdjustments.valueMap.find(curID);
+            if (f != currencyAdjustments.valueMap.end())
+            {
+                adjustments.valueMap[curID] = f->second;
+            }
         }
         else if (oneCurrency.second.systemID == ASSETCHAINS_CHAINID &&
                  (!crossChainCurrencies.count(oneCurrency.second.GetID()) || !crossChainCurrencyStates.count(oneCurrency.second.GetID())))
         {
             UniValue params(UniValue::VARR);
             params.push_back(EncodeDestination(CIdentityID(oneCurrency.second.GetID())));
-            currencyState = CCoinbaseCurrencyState(find_value(getcurrencystate(params, false), "currencystate"));
+
+            UniValue stateResult = getcurrencystate(params, false);
+            if (!(stateResult.isArray() && stateResult.size()))
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid currency state for currency");
+            }
+            currencyState = CCoinbaseCurrencyState(find_value(stateResult[0], "currencystate"));
 
             if (!currencyState.IsValid())
             {
@@ -843,14 +863,15 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
 
         // we add all fractionals with more than one currency and matching non-fractionals in the adjustment set
         // unless already present
-        if (!(allCurrencies.count(oneCurrency.second.GetID()) || (!allCurrencies[oneCurrency.second.GetID()].second.IsValid()) && currencyState.IsValid()) &&
+        auto it = allCurrencies.find(curID);
+        if ((it == allCurrencies.end() || (!it->second.second.IsValid() && currencyState.IsValid())) &&
             ((oneCurrency.second.IsFractional() && oneCurrency.second.currencies.size() > 1) || adjustments.valueMap.size()))
         {
             allCurrencies[oneCurrency.second.GetID()] = {oneCurrency.second, currencyState};
         }
     }
 
-    if (debugExit)
+    if (outputCurrencyStatesOnly || debugExit)
     {
         UniValue allCurrenciesUni(UniValue::VARR);
         UniValue allCurrencyStatesUni(UniValue::VARR);
@@ -862,6 +883,25 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                 allCurrencyStatesUni.push_back(oneCurrency.second.second.ToUniValue());
             }
         }
+
+        std::string chainTableEntryStr = "** ERROR getting chain table entry **";
+
+        if (chainActive.Height() > 0)
+        {
+            CBlockIndex *pIndex = chainActive[1];
+            CBlock block;
+
+            if (ReadBlockFromDisk(block, pIndex, Params().consensus) && block.vtx.size())
+            {
+                // get a chain table entry for this chain with {fullname, block1hash, block1time, block1coinbasehash, testnetbool}
+                chainTableEntryStr = "{\"" + std::string(ASSETCHAINS_SYMBOL) + (IsVerusActive() ? "\", " : "." + VERUS_CHAINNAME + "\", ") +
+                                        "uint256S(\"" + block.GetHash().GetHex() + "\"), " +
+                                        std::to_string(block.nTime) + ", " +
+                                        "uint256S(\"" + block.vtx[0].GetHash().GetHex() + "\"), " +
+                                        (PBAAS_TESTMODE ? "true" : "false") + "}";
+            }
+        }
+        result.pushKV("chaintableentry", chainTableEntryStr);
         result.pushKV("allcurrencies", allCurrenciesUni);
         result.pushKV("allcurrencyStates", allCurrencyStatesUni);
         return result;
@@ -919,26 +959,30 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                     adjustmentStack.pop_back();
                     currencyStack.pop_back();
 
-                    // first, determine maximum adjustment of any currency in the map, since we are looking for negative adjustments
-                    // get minimum
-                    for (auto &oneAdj : lastAdjustment.valueMap)
+                    if (excludedBaskets.count(lastCurrency.first))
                     {
-                        largestAdjustment = std::max(largestAdjustment, oneAdj.second);
+                        // an excluded basket is not adjusted: no balancer, no holder cut, and a container holding it sees no cut from it
+                        largestAdjustment = 0;
+                        lastAdjustment = CCurrencyValueMap();
+                    }
+                    else
+                    {
+                        // first, determine maximum adjustment of any currency in the map, since we are looking for negative adjustments
+                        for (auto &oneAdj : lastAdjustment.valueMap)
+                        {
+                            largestAdjustment = std::max(largestAdjustment, oneAdj.second);
+                        }
+                        if (largestAdjustment != 0)
+                        {
+                            lastAdjustment.valueMap[lastCurrency.first] = largestAdjustment;
+                            currenciesByAdjustment.insert({lastCurrency.first, lastAdjustment});
+                            allCurrenciesToAdjust.valueMap[lastCurrency.first] = largestAdjustment;
+                        }
                     }
 
-                    if (largestAdjustment != 0)
-                    {
-                        // we remove equivalent of the largest amount from this currency's supply
-                        // and add disgorgement adjustments, reductions should be retrieved by allCurrenciesToAdjust
-                        lastAdjustment.valueMap[lastCurrency.first] = largestAdjustment;
-                        currenciesByAdjustment.insert({lastCurrency.first, lastAdjustment});
-                        allCurrenciesToAdjust.valueMap[lastCurrency.first] = largestAdjustment;
-                    }
-
-                    // if we are recursing and have a reduction value for this currency, return it
+                    // for recursion caller's reserves, this currency is removed by largestAdjustment
                     if (!adjustmentStack.empty() && largestAdjustment != 0)
                     {
-                        // for recursion caller's reserves, this currency is removed by largestAdjustment
                         adjustmentStack.back().valueMap[lastCurrency.first] = largestAdjustment;
                     }
 
@@ -966,23 +1010,31 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                 }
                 else
                 {
-                    // fractional
-                    auto curIt = allCurrencies.find(currencyStack.back().second.first.currencies[countStack.back()]);
+                    // fractional: an unadjusted reserve is not in allCurrencies, and the recursion needs only its definition
+                    uint160 reserveID = currencyStack.back().second.first.currencies[countStack.back()];
+                    std::pair<uint160, std::pair<CCurrencyDefinition, CCoinbaseCurrencyState>> reserveEntry;
+                    auto curIt = allCurrencies.find(reserveID);
+                    auto defIt = knownDefinitions.find(reserveID);
                     if (curIt != allCurrencies.end())
                     {
-                        auto adjCurIt = currenciesByAdjustment.find(curIt->first);
+                        reserveEntry = *curIt;
+                    }
+                    else if (defIt != knownDefinitions.end())
+                    {
+                        reserveEntry = {reserveID, {defIt->second, CCoinbaseCurrencyState()}};
+                    }
+                    if (reserveEntry.second.first.IsValid())
+                    {
+                        auto adjCurIt = currenciesByAdjustment.find(reserveID);
                         if (adjCurIt != currenciesByAdjustment.end())
                         {
-                            // we already have the answer. just clean up recursion
-                            currencyStack.push_back(*curIt);
-                            countStack.push_back((currencyStack.back().second.first.IsFractional() ? currencyStack.back().second.first.currencies.size() - 1 : 0));
+                            currencyStack.push_back(reserveEntry);
+                            countStack.push_back((reserveEntry.second.first.IsFractional() ? reserveEntry.second.first.currencies.size() - 1 : 0));
                             adjustmentStack.push_back(adjCurIt->second);
                         }
                         else
                         {
-                            // recurse, get results, and move to the next in this currency
-                            // results of each currency are stored before loop exit
-                            currencyStack.push_back(*curIt);
+                            currencyStack.push_back(reserveEntry);
                             countStack.push_back(-1);
                             adjustmentStack.push_back(CCurrencyValueMap());
                         }
@@ -990,7 +1042,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                     }
                     else
                     {
-                        errors.push_back(std::string("Missing currency definition: ") + EncodeDestination(CIdentityID(currencyStack.back().second.first.currencies[countStack.back()])));
+                        errors.push_back(std::string("Missing currency definition: ") + EncodeDestination(CIdentityID(reserveID)));
                     }
                 }
             }
@@ -1315,7 +1367,6 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
 
     std::map<int,int> evalCodePriority({{EVAL_RESERVE_OUTPUT,0}, {EVAL_RESERVE_TRANSFER,1}, {EVAL_IDENTITY_COMMITMENT,2}, {EVAL_RESERVE_DEPOSIT,3}});
 
-    static const CAmount tBTCRestitutionConversionRate = 3666659260;
     std::map<CTxDestination, std::pair<CCurrencyValueMap,CCurrencyValueMap>> thisChainAddressRestitutionCredit;
 
     // first go through addresses of all UTXOs needing reduction and create the spends and outputs to do so
@@ -1605,7 +1656,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
         {
             // create a transaction for cross-chain to disgorge the bridge amount into the adjustment address
             // for that chain
-            uint32_t flags = flags = CReserveTransfer::VALID + CReserveTransfer::PROHIBITED_DISGORGEMENT + CReserveTransfer::CROSS_SYSTEM;
+            uint32_t flags = CReserveTransfer::VALID + CReserveTransfer::PROHIBITED_DISGORGEMENT + CReserveTransfer::CROSS_SYSTEM;
             //CAmount amountToBurn = oneChainDeposits.valueMap[oneCurReduction.first] -
             //    CCurrencyState::NativeToReserveRaw(oneChainDeposits.valueMap[oneCurReduction.first], SATOSHIDEN - oneCurReduction.second);
             CAmount amountToBurn = CCurrencyState::NativeToReserveRaw(oneChainDeposits.valueMap[oneCurReduction.first], oneCurReduction.second);
@@ -1697,6 +1748,39 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
     // by creating an unfunded refund transaction to the adjustment ID for this chain. the adjustment ID
     // will burn these currencies in provable burn transactions
 
+    // override keys must name adjusted fractionals: a misnamed preservesupply would otherwise leave its basket cut in full with no notice
+    for (auto &onePreserved : preservedSupply)
+    {
+        if (!currenciesByAdjustment.count(onePreserved.first) || !allCurrencies[onePreserved.first].first.IsFractional())
+        {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "currencyoverrides: preservesupply names a currency that is not an adjusted fractional: " +
+                                                        EncodeDestination(CIdentityID(onePreserved.first)));
+        }
+    }
+    for (auto &oneExcess : disgorgeExcess)
+    {
+        if (!currenciesByAdjustment.count(oneExcess.first) || !allCurrencies[oneExcess.first].first.IsFractional())
+        {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "currencyoverrides: disgorgeexcess names a currency that is not an adjusted fractional: " +
+                                                    EncodeDestination(CIdentityID(oneExcess.first)));
+        }
+        CCurrencyValueMap basketReserves(allCurrencies[oneExcess.first].second.currencies, allCurrencies[oneExcess.first].second.reserves);
+        CAmount basketCut = allCurrenciesToAdjust.valueMap[oneExcess.first];
+        for (auto &oneReserve : oneExcess.second.valueMap)
+        {
+            if (!basketReserves.valueMap.count(oneReserve.first))
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "currencyoverrides: disgorgeexcess names a reserve the basket does not hold: " + EncodeDestination(CIdentityID(oneReserve.first)));
+            }
+            CAmount reserveCut = allCurrenciesToAdjust.valueMap.count(oneReserve.first) ? allCurrenciesToAdjust.valueMap[oneReserve.first] : 0;
+            if (basketCut - reserveCut + oneReserve.second >= SATOSHIDEN)
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "currencyoverrides: disgorgeexcess plus the reimbursement fraction must stay below one for " +
+                                                        EncodeDestination(CIdentityID(oneReserve.first)));
+            }
+        }
+    }
+
     std::map<uint160, UniValue> allChainCurReductionMapUni;
     for (auto oneCurrency : currenciesByAdjustment)
     {
@@ -1712,6 +1796,21 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
 
             CCurrencyValueMap reservesMap = CCurrencyValueMap(allCurrencies[oneCurrency.first].second.currencies, allCurrencies[oneCurrency.first].second.reserves);
             CCurrencyValueMap burnedAmounts;
+
+            // a preserved amount of this basket's supply (tokens held where the cleanup cannot reach them, such as a gateway's
+            // reserve deposits) and the same fraction of every reserve are left out of the burn and the reserve pulls.
+            // Holders are still cut and reimbursed by the max-rule fraction, so the supply field ends equal to the tokens outstanding.
+            CAmount preserved = preservedSupply.count(oneCurrency.first) ? preservedSupply.find(oneCurrency.first)->second : 0;
+            if (preserved < 0 || preserved >= curState.supply)
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "currencyoverrides: preservesupply for " + curDef.name + " must be below its supply");
+            }
+            CAmount preservedFraction = preserved ? CCurrencyDefinition::CalculateRatioOfTwoValues(preserved, curState.supply) : 0;
+            CCurrencyValueMap preservedReserves;
+            for (auto &oneReserve : reservesMap.valueMap)
+            {
+                preservedReserves.valueMap[oneReserve.first] = CCurrencyState::NativeToReserveRaw(oneReserve.second, preservedFraction);
+            }
 
             // loop through all reductions for this currency and create an unfunded reserve transfer for each one
             // sending to this chain's adjusting ID
@@ -1729,12 +1828,12 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                     flags = CReserveTransfer::VALID + CReserveTransfer::REFUND + CReserveTransfer::PROHIBITED_DISGORGEMENT;
                 }
 
-                // CAmount amountToBurn = reservesMap.valueMap[oneCurReduction.first] -
-                //    CCurrencyState::NativeToReserveRaw(reservesMap.valueMap[oneCurReduction.first], SATOSHIDEN - oneCurReduction.second);
+                CAmount cutBase = (oneCurReduction.first == oneCurrency.first) ?
+                    allCurrencies[oneCurrency.first].second.supply - preserved :
+                    reservesMap.valueMap[oneCurReduction.first] - preservedReserves.valueMap[oneCurReduction.first];
                 CAmount amountToBurn = (oneCurReduction.first == oneCurrency.first) ?
-                    CCurrencyState::NativeToReserveRaw(allCurrencies[oneCurrency.first].second.supply, oneCurReduction.second) :
-                    reservesMap.valueMap[oneCurReduction.first] -
-                        CCurrencyState::NativeToReserveRaw(reservesMap.valueMap[oneCurReduction.first], SATOSHIDEN - oneCurReduction.second);
+                    CCurrencyState::NativeToReserveRaw(cutBase, oneCurReduction.second) :
+                    cutBase - CCurrencyState::NativeToReserveRaw(cutBase, SATOSHIDEN - oneCurReduction.second);
 
                 burnedAmounts.valueMap[oneCurReduction.first] = amountToBurn;
 
@@ -1773,6 +1872,25 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                 utxosOutput++;
             }
 
+            CCoinbaseCurrencyState postBalancerState = curState;
+            auto reserveIdxMap = postBalancerState.GetReserveMap();
+            for (auto &oneBurn : burnedAmounts.valueMap)
+            {
+                if (oneBurn.first == oneCurrency.first)
+                {
+                    postBalancerState.supply -= oneBurn.second;
+                }
+                else if (reserveIdxMap.count(oneBurn.first))
+                {
+                    postBalancerState.reserves[reserveIdxMap[oneBurn.first]] -= oneBurn.second;
+                }
+            }
+            bool postBalancerValid = postBalancerState.IsValid() && postBalancerState.ValidateConversionLimits(true);
+            if (!postBalancerValid)
+            {
+                errors.push_back("post-balancer state of " + curDef.name + " fails conversion limits; its adjustment import would refund every transfer");
+            }
+
             if (curDef.systemID == ASSETCHAINS_CHAINID)
             {
                 CCurrencyValueMap excludeBasket(burnedAmounts);
@@ -1786,6 +1904,14 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
             txOutput.pushKV("initialreserves", reservesMap.ToUniValue());
             txOutput.pushKV("reducedby", burnedAmounts.ToUniValue());
             txOutput.pushKV("reducedbymultiple", oneCurrency.second.ToUniValue());
+            txOutput.pushKV("postbalancerstate", postBalancerState.ToUniValue());
+            txOutput.pushKV("postbalancerstatevalid", postBalancerValid);
+            if (preserved)
+            {
+                txOutput.pushKV("preservedsupply", ValueFromAmount(preserved));
+                txOutput.pushKV("preservedreserves", preservedReserves.ToUniValue());
+            }
+
             txOutput.pushKV("txchain", EncodeDestination(CIdentityID(curDef.systemID)));
 
             if (curDef.systemID == ASSETCHAINS_CHAINID)
@@ -1889,8 +2015,14 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                                                         allCurrenciesToAdjust.valueMap[oneReserveCur.first] :
                                                         0;
 
-                        // if reserve was deducted less than basket, refund difference
+                        // if reserve was deducted less than basket, refund difference; an operator margin for this basket and reserve
+                        // (currencyoverrides disgorgeexcess) is paid out by the same shares
                         CAmount reimbursePercent = reductionPercent - reserveDeduction;
+                        auto excessIt = disgorgeExcess.find(recursionStack.back().second->first);
+                        if (excessIt != disgorgeExcess.end() && excessIt->second.valueMap.count(oneReserveCur.first))
+                        {
+                            reimbursePercent += excessIt->second.valueMap.find(oneReserveCur.first)->second;
+                        }
 
                         CAmount thisAddressPercent = CCurrencyDefinition::CalculateRatioOfTwoValues(recursionStack.back().second->second, curState.supply);
 
@@ -1901,21 +2033,12 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
 
                         if (allCurrencies[oneReserveCur.first].first.IsFractional() && reserveDeduction > 0)
                         {
-                            // if this reserve is a reduced fractional, we should recurse
-                            CCurrencyValueMap oneReserveMap(allCurrencies[oneReserveCur.first].second.currencies, allCurrencies[oneReserveCur.first].second.reserves);
-                            for (auto &oneCurID : allCurrencies[oneReserveCur.first].second.currencies)
+                            // this reserve is a reduced basket; the holder's indirect share of it is reimbursed from that
+                            // basket at the next level, which recurses further into baskets it holds
+                            CAmount derivativeAmount = CCoinbaseCurrencyState::NativeToReserveRaw(oneReserveCur.second, thisAddressPercent);
+                            if (derivativeAmount)
                             {
-                                // if it is a reduced fractional, there should be a chance for reimbursement
-                                if (allCurrencies[oneCurID].first.IsFractional() &&
-                                    allCurrenciesToAdjust.valueMap.count(oneCurID) &&
-                                    allCurrenciesToAdjust.valueMap[oneCurID] != 0)
-                                {
-                                    CAmount derivativeAmount = CCoinbaseCurrencyState::NativeToReserveRaw(oneReserveMap.valueMap[oneCurID], thisAddressPercent);
-                                    if (derivativeAmount)
-                                    {
-                                        reimbursableReserves.valueMap[oneCurID] += derivativeAmount;
-                                    }
-                                }
+                                reimbursableReserves.valueMap[oneReserveCur.first] += derivativeAmount;
                             }
                         }
 
@@ -1960,8 +2083,15 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                                                 allCurrenciesToAdjust.valueMap[oneReserveCur.first] :
                                                 0;
 
-                // if reserve was deducted less than basket, refund difference
+                // if reserve was deducted less than basket, refund difference; an operator margin for this basket and reserve
+                // (currencyoverrides disgorgeexcess) is paid out by the same shares
                 CAmount reimbursePercent = reductionPercent - reserveDeduction;
+                auto excessIt = disgorgeExcess.find(oneReimbursementData.first);
+                if (excessIt != disgorgeExcess.end() && excessIt->second.valueMap.count(oneReserveCur.first))
+                {
+                    reimbursePercent += excessIt->second.valueMap.find(oneReserveCur.first)->second;
+                }
+
                 CAmount totalReimbursement = CCoinbaseCurrencyState::NativeToReserveRaw(curCurMap.valueMap[oneReserveCur.first], reimbursePercent);
                 CAmount thisReimbursement = CCoinbaseCurrencyState::NativeToReserveRaw(totalReimbursement, oneReserveCur.second);
 
@@ -2073,17 +2203,25 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
     }
 
     UniValue adjustmentsByAddressUni(UniValue::VOBJ);
-    uint160 vethID = CVDXF::GetID("veth");
-    uint160 tbtcID = CVDXF::GetID("tbtc.veth");
     for (auto &oneAddress : adjustmentsByAddress)
     {
-        CAmount totalRestitutionCurrencyCredit = thisChainAddressRestitutionCredit[oneAddress.first].second.valueMap.count(vethID) ?
-                                                    thisChainAddressRestitutionCredit[oneAddress.first].second.valueMap[vethID] :
-                                                    0;
-        totalRestitutionCurrencyCredit += thisChainAddressRestitutionCredit[oneAddress.first].second.valueMap.count(tbtcID) ?
-                                                    CCurrencyState::NativeToReserveRaw(thisChainAddressRestitutionCredit[oneAddress.first].second.valueMap[tbtcID],
-                                                                                        tBTCRestitutionConversionRate) :
-                                                    0;
+        CCurrencyValueMap totalRestitutionMap = thisChainAddressRestitutionCredit[oneAddress.first].second.IntersectingValues(restitutionConversionRates);
+        CAmount totalRestitutionCurrencyCredit = 0;
+        for (auto &oneCurrencyCredit : totalRestitutionMap.valueMap)
+        {
+            if (oneCurrencyCredit.second > 0)
+            {
+                CAmount restitutionCurrencyCredit = CCurrencyState::NativeToReserveRaw(oneCurrencyCredit.second, restitutionConversionRates.valueMap.find(oneCurrencyCredit.first)->second);
+                if (restitutionCurrencyCredit < 0)
+                {
+                    errors.push_back("restitution conversion overflow: " + std::to_string(restitutionCurrencyCredit));
+                }
+                else
+                {
+                    totalRestitutionCurrencyCredit += restitutionCurrencyCredit;
+                }
+            }
+        }
         oneAddress.second.pushKV("totalrestitutioncredit", thisChainAddressRestitutionCredit[oneAddress.first].second.ToUniValue());
         oneAddress.second.pushKV("restitutioncurrencycredit", ValueFromAmount(totalRestitutionCurrencyCredit));
         adjustmentsByAddressUni.pushKV(EncodeDestination(oneAddress.first), oneAddress.second);
@@ -2120,6 +2258,62 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
     }
     result.pushKV("currencyreimbursementsbychain", allChainCurrencyReimbursementsUni);
 
+    // after the reimbursement pass: the state each basket's one-import posting leaves, and the dust it retains (native dust the
+    // aggregation skips, truncation). It stays in the basket with its holders; this row shows whether the limits still hold.
+    UniValue postImportUni(UniValue::VARR);
+    for (auto &oneCurrency : currenciesByAdjustment)
+    {
+        CCurrencyDefinition &curDef = allCurrencies[oneCurrency.first].first;
+        CCoinbaseCurrencyState &curState = allCurrencies[oneCurrency.first].second;
+        if (!curDef.IsFractional())
+        {
+            continue;
+        }
+        CCoinbaseCurrencyState postImportState = curState;
+        auto reserveIdxMap = postImportState.GetReserveMap();
+        CAmount basketCut = oneCurrency.second.valueMap[oneCurrency.first];
+        CAmount preserved = preservedSupply.count(oneCurrency.first) ? preservedSupply.find(oneCurrency.first)->second : 0;
+        CAmount preservedFraction = preserved ? CCurrencyDefinition::CalculateRatioOfTwoValues(preserved, curState.supply) : 0;
+        for (auto &oneBurn : allChainCurrencyAdjustments[curDef.systemID][oneCurrency.first].valueMap)       // the balancer's legs (:1786)
+        {
+            if (oneBurn.first == oneCurrency.first)
+            {
+                postImportState.supply -= oneBurn.second;
+            }
+            else if (reserveIdxMap.count(oneBurn.first))
+            {
+                postImportState.reserves[reserveIdxMap[oneBurn.first]] -= oneBurn.second;
+            }
+        }
+        CCurrencyValueMap dustRetained;
+        for (auto &oneReserve : CCurrencyValueMap(curState.currencies, curState.reserves).valueMap)
+        {
+            CAmount paid = allChainCurrencyReimbursements[curDef.systemID][oneCurrency.first].valueMap[oneReserve.first];
+            postImportState.reserves[reserveIdxMap[oneReserve.first]] -= paid;
+            CAmount reserveCut = oneCurrency.second.valueMap.count(oneReserve.first) ? oneCurrency.second.valueMap[oneReserve.first] : 0;
+            CAmount excessPercent = disgorgeExcess.count(oneCurrency.first) && disgorgeExcess.find(oneCurrency.first)->second.valueMap.count(oneReserve.first) ?
+                                        disgorgeExcess.find(oneCurrency.first)->second.valueMap.find(oneReserve.first)->second : 0;
+            CAmount base = oneReserve.second - CCurrencyState::NativeToReserveRaw(oneReserve.second, preservedFraction);    // the preserved share is never owed
+            CAmount owed = CCurrencyState::NativeToReserveRaw(base, std::max<CAmount>(0, basketCut - reserveCut) + excessPercent);
+            if (owed > paid)
+            {
+                dustRetained.valueMap[oneReserve.first] = owed - paid;
+            }
+        }
+        bool postImportValid = postImportState.IsValid() && postImportState.ValidateConversionLimits(true);
+        if (!postImportValid)
+        {
+            errors.push_back("post-import state of " + curDef.name + " fails conversion limits; its import would refund every transfer: set a disgorgeexcess margin on its uncut reserve");
+        }
+        UniValue oneUni(UniValue::VOBJ);
+        oneUni.pushKV("currency", EncodeDestination(CIdentityID(oneCurrency.first)));
+        oneUni.pushKV("postimportstate", postImportState.ToUniValue());
+        oneUni.pushKV("postimportstatevalid", postImportValid);
+        oneUni.pushKV("dustretained", dustRetained.ToUniValue());
+        postImportUni.push_back(oneUni);
+    }
+    result.pushKV("postimportstates", postImportUni);
+
     // now, go through all our transactions and calculate fees needed
     // for this chain, try to get exactly matching fee outputs for all transactions
     // if we can't, make transactions to fund with all outputs needed, so next time
@@ -2127,7 +2321,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
 
     // in order to include funded, ready to sign transactions, we need to have a large number of small native
     // outputs available on the adjusting destination for the current chain. they are kept here until used
-    std::multimap<CCurrencyValueMap,CUTXORef> feeUTXOs;
+    std::multimap<std::vector<unsigned char>, CUTXORef> feeUTXOs;
 
     if (adjustingDestinations.count(ASSETCHAINS_CHAINID))
     {
@@ -2170,8 +2364,8 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                         totalCurrency.valueMap[ASSETCHAINS_CHAINID] >= 0 &&
                         totalCurrency.valueMap[ASSETCHAINS_CHAINID] < SATOSHIDEN)
                     {
-                        feeUTXOs.insert({totalCurrency, CUTXORef(uint256S(uni_get_str(find_value(allFeeUtxosUni[i],"txid"))),
-                                                        uni_get_int(find_value(allFeeUtxosUni[i],"outputIndex")))});
+                        feeUTXOs.insert({::AsVector(totalCurrency.CanonicalMap()), CUTXORef(uint256S(uni_get_str(find_value(allFeeUtxosUni[i],"txid"))),
+                                                                                            uni_get_int(find_value(allFeeUtxosUni[i],"outputIndex")))});
                     }
                 }
             }
@@ -2226,7 +2420,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                         searchMap = coins.vout[txin.prevout.n].scriptPubKey.ReserveOutValue();
                         searchMap.valueMap[ASSETCHAINS_CHAINID] = coins.vout[txin.prevout.n].nValue;
 
-                        for (auto searchRange = feeUTXOsScratch.equal_range(searchMap);
+                        for (auto searchRange = feeUTXOsScratch.equal_range(::AsVector(searchMap.CanonicalMap()));
                             searchRange.first != searchRange.second; searchRange.first++)
                         {
                             if (searchRange.first->second == txin.prevout)
@@ -2269,9 +2463,8 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
                         }
                     }
 
-                    std::multimap<CCurrencyValueMap, CUTXORef>::iterator oneFound = feeUTXOsScratch.lower_bound({txIter.first->second.second});
-
-                    if (oneFound != feeUTXOsScratch.end() && oneFound->first == txIter.first->second.second)
+                    auto oneFound = feeUTXOsScratch.find(::AsVector(txIter.first->second.second.CanonicalMap()));
+                    if (oneFound != feeUTXOsScratch.end())
                     {
                         txIter.first->second.first.vin.push_back(CTxIn(oneFound->second));
                         feeFundingFound += txIter.first->second.second;

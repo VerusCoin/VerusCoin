@@ -49,6 +49,8 @@ using namespace libzcash;
 CAmount GetIdentityFeeFactor(const CTransaction &tx, CReserveTransactionDescriptor &txDesc, bool &isIdentity);
 CAmount GetMinRelayFeeForOutputs(const std::vector<SendManyRecipient> &tOutputs, const std::vector<SendManyRecipient> &zOutputs, CAmount identityFeeFactor, bool isIdentity);
 
+bool ValidateStakeTransaction(const CTransaction &stakeTx, CStakeParams &stakeParams, bool validateSig);
+
 extern char ASSETCHAINS_SYMBOL[KOMODO_ASSETCHAIN_MAXLEN];
 extern int32_t VERUS_MIN_STAKEAGE;
 const std::string ADDR_TYPE_SPROUT = "sprout";
@@ -56,7 +58,6 @@ const std::string ADDR_TYPE_SAPLING = "sapling";
 
 extern UniValue TxJoinSplitToJSON(const CTransaction& tx);
 extern uint8_t ASSETCHAINS_PRIVATE;
-uint32_t komodo_segid32(char *coinaddr);
 
 int64_t nWalletUnlockTime;
 static CCriticalSection cs_nWalletUnlockTime;
@@ -1381,12 +1382,21 @@ UniValue signdata(const UniValue& params, bool fHelp)
             {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "If mmrsalt is specified for array data, it must be as an array of salt values with the same length as the data");
             }
+            for (int idx = 0; idx < mmrSaltUni.size(); idx++)
+            {
+                std::string mmrSaltStr = uni_get_str(mmrSaltUni[idx]);
+                if (!mmrSaltStr.empty() && !(mmrSaltStr.size() == 64 && IsHex(mmrSaltStr)))
+                {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "If mmrsalt is specified for object data, it must be as a salt value in hex");
+                }
+            }
             priorMMRUni = find_value(params[0], "priormmr");
         }
         else if (mmrDataUni.isObject())
         {
             mmrSaltUni = find_value(params[0], "mmrsalt");
-            if (!mmrSaltUni.isNull() && !(mmrSaltUni.isStr() && IsHex(uni_get_str(mmrSaltUni))))
+            std::string mmrSaltStr = uni_get_str(mmrSaltUni);
+            if (!mmrSaltStr.empty() && !(mmrSaltStr.size() == 64 && IsHex(mmrSaltStr)))
             {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "If mmrsalt is specified for object data, it must be as a salt value in hex");
             }
@@ -1612,7 +1622,19 @@ UniValue signdata(const UniValue& params, bool fHelp)
                 // salt is not used if we already have the object hash, but retain it anyhow
                 if (mmrSaltUni.size() || createMMR)
                 {
-                    mmrSalt.push_back(mmrSaltUni.size() > i ? uint256(ParseHex(uni_get_str(mmrSaltUni[i]))) : uint256());
+                    if (mmrSaltUni.size() > i)
+                    {
+                        std::string saltStr = uni_get_str(mmrSaltUni[i]);
+                        if (!(saltStr.size() == 64 && IsHex(saltStr)))
+                        {
+                            throw JSONRPCError(RPC_INVALID_PARAMETER, "mmrsalt entries must be 32 byte hex strings");
+                        }
+                        mmrSalt.push_back(uint256(ParseHex(saltStr)));
+                    }
+                    else
+                    {
+                        mmrSalt.push_back(uint256());
+                    }
                 }
                 msgHash = uint256(dataVec);
                 UniValue oneItemObj = find_value(oneItem, "vdxfdata");
@@ -1640,7 +1662,12 @@ UniValue signdata(const UniValue& params, bool fHelp)
                     CSaltedData saltedObject(dataVec);
                     if (mmrSaltUni.size() > i)
                     {
-                        saltedObject.salt = uint256(ParseHex(uni_get_str(mmrSaltUni[i])));
+                        std::string saltStr = uni_get_str(mmrSaltUni[i]);
+                        if (!(saltStr.size() == 64 && IsHex(saltStr)))
+                        {
+                            throw JSONRPCError(RPC_INVALID_PARAMETER, "salt entries must be 32 byte hex strings");
+                        }
+                        saltedObject.salt = uint256(ParseHex(saltStr));
                     }
                     mmrSalt.push_back(saltedObject.salt);
                     msgHash = saltedObject.GetHash(hw);
@@ -2144,11 +2171,11 @@ UniValue decryptdata(const UniValue& params, bool fHelp)
                         {
                             if (wIvk.IsNull())
                             {
-                                mmrDescr.Decrypt();
+                                mmrDescr = mmrDescr.Decrypt();
                             }
                             else
                             {
-                                mmrDescr.Decrypt(wIvk);
+                                mmrDescr = mmrDescr.Decrypt(wIvk);
                             }
                             newVDXFData.push_back(mmrDescr.ToUniValue());
                         }
@@ -3043,9 +3070,6 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
         entry.push_back(Pair("address", EncodeDestination(dest)));
     }
 }
-
-bool ValidateStakeTransaction(const CCurrencyDefinition &sourceChain, const CTransaction &stakeTx, CStakeParams &stakeParams, bool slowValidation=true);
-bool ValidateStakeTransaction(const CTransaction &stakeTx, CStakeParams &stakeParams, bool slowValidation=true);
 
 std::pair<std::vector<CReserveTransfer>, std::vector<std::vector<int>>> GetReserveTransferImportOutputMapping(const CTransaction &tx, int outNum, CCrossChainImport &cci, CCrossChainImport &sysCCI, CPBaaSNotarization &importNotarization, int32_t &importOutput, uint32_t nHeight);
 UniValue GetReserveTransferProgress(const CTransaction &tx, int outNum, const CReserveTransfer &rt, CCostBasisTracker *pCurrenciesCostBases=nullptr,
@@ -8183,8 +8207,6 @@ UniValue z_listoperationids(const UniValue& params, bool fHelp)
 #include "script/sign.h"
 int32_t decode_hex(uint8_t *bytes,int32_t n,char *hex);
 extern std::string NOTARY_PUBKEY;
-uint32_t komodo_stake(int32_t validateflag,arith_uint256 bnTarget,int32_t nHeight,uint256 hash,int32_t n,uint32_t blocktime,uint32_t prevtime,char *destaddr);
-void komodo_segids(uint8_t *hashbuf,int32_t height,int32_t n);
 
 int32_t komodo_notaryvin(CMutableTransaction &txNew,uint8_t *notarypub33)
 {

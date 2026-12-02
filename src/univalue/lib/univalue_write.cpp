@@ -15,14 +15,36 @@ static string json_escape(const string& inS)
     string outS;
     outS.reserve(inS.size() * 2);
 
-    for (unsigned int i = 0; i < inS.size(); i++) {
+    for (size_t i = 0; i < inS.size(); ) {
         unsigned char ch = inS[i];
-        const char *escStr = escapes[ch];
+        if (ch < 0x80) {
+            const char *escStr = escapes[ch];
 
-        if (escStr)
-            outS += escStr;
-        else
-            outS += ch;
+            if (escStr)
+                outS += escStr;
+            else
+                outS += ch;
+            i++;
+            continue;
+        }
+        // a well-formed UTF-8 sequence is copied; any other byte is written as U+FFFD, so the output always reads back
+        size_t len = (ch >= 0xc2 && ch <= 0xdf) ? 2 : (ch >= 0xe0 && ch <= 0xef) ? 3 : (ch >= 0xf0 && ch <= 0xf4) ? 4 : 0;
+        bool ok = len && i + len <= inS.size();
+        for (size_t j = 1; ok && j < len; j++) {
+            ok = ((unsigned char)inS[i + j] & 0xc0) == 0x80;
+        }
+        if (ok) {
+            unsigned char c1 = inS[i + 1];
+            // overlong forms, surrogates and values above U+10FFFF
+            ok = !((ch == 0xe0 && c1 < 0xa0) || (ch == 0xed && c1 > 0x9f) || (ch == 0xf0 && c1 < 0x90) || (ch == 0xf4 && c1 > 0x8f));
+        }
+        if (ok) {
+            outS.append(inS, i, len);
+            i += len;
+        } else {
+            outS += "\\ufffd";
+            i++;
+        }
     }
 
     return outS;

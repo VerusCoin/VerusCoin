@@ -20,11 +20,6 @@
 #include "txdb.h"
 
 extern CTxMemPool mempool;
-bool IsValidBlockOneCoinbase(const std::vector<CTxOut> &outputs,
-                            const CRPCChainData &launchChain,
-                            const CCurrencyDefinition &newChainCurrency,
-                            CValidationState &state,
-                            bool &knownCapped);
 
 CCommitmentHash::CCommitmentHash(const CTransaction &tx)
 {
@@ -66,8 +61,24 @@ CIdentity::CIdentity(const CTransaction &tx, int *voutNum, const uint160 &onlyTh
     }
 }
 
+// an identity whose ID is a currency this chain knows must carry the active-currency flag. three VRSC identities
+// (Bridge.vETH@, MKR.vETH@, DAI.vETH@) were defined without it. after the window, the next update of such an identity
+// must set the flag, and setting it then is a repair, not a definition: no definition output and no revocation or
+// recovery authority is required for it
+bool CIdentity::IdentityNeedsCurrencyFlag(const CIdentity &oldIdentity, uint32_t height)
+{
+    static std::set<uint160> identitySet({CVDXF::GetID("Bridge.vETH.VRSC."),
+                                        CVDXF::GetID("MKR.vETH.VRSC."),
+                                        CVDXF::GetID("DAI.vETH.VRSC.")});
+    return identitySet.count(oldIdentity.GetID()) &&
+           IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) &&
+           !oldIdentity.HasActiveCurrency() &&
+           ConnectedChains.GetCachedCurrency(oldIdentity.GetID()).IsValid();
+}
+
 bool CIdentity::IsInvalidMutation(const CIdentity &newIdentity, uint32_t height, uint32_t expiryHeight) const
 {
+    bool heightLocking = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1));
     auto nSolVersion = CConstVerusSolutionVector::GetVersionByHeight(height);
     if (parent != newIdentity.parent ||
         (nSolVersion < CActivationHeight::ACTIVATE_IDCONSENSUS2 && name != newIdentity.name) ||
@@ -83,6 +94,7 @@ bool CIdentity::IsInvalidMutation(const CIdentity &newIdentity, uint32_t height,
         ((newIdentity.flags & ~(FLAG_REVOKED + FLAG_ACTIVECURRENCY + FLAG_LOCKED + FLAG_TOKENIZED_CONTROL)) && (newIdentity.nVersion >= VERSION_PBAAS)) ||
         (IsLocked(height) && (!newIdentity.IsRevoked() && !newIdentity.IsLocked(height))) ||
         (HasActiveCurrency() && !newIdentity.HasActiveCurrency()) ||
+        (CIdentity::IdentityNeedsCurrencyFlag(*this, height) && !newIdentity.HasActiveCurrency()) ||
         (HasTokenizedControl() && !newIdentity.HasTokenizedControl()) ||
         newIdentity.nVersion < VERSION_FIRSTVALID ||
         newIdentity.nVersion > VERSION_LASTVALID)
@@ -106,8 +118,11 @@ bool CIdentity::IsInvalidMutation(const CIdentity &newIdentity, uint32_t height,
                         return true;
                     }
                     else if (!newIdentity.IsLocked() &&
-                                (newIdentity.unlockAfter < (unlockAfter + expiryHeight)) &&
-                                !(unlockAfter > MAX_UNLOCK_DELAY && newIdentity.unlockAfter == (MAX_UNLOCK_DELAY + expiryHeight)))
+                             (heightLocking ?
+                                (expiryHeight == 0 ||
+                                 (uint64_t)newIdentity.unlockAfter < std::min<uint64_t>(unlockAfter, MAX_UNLOCK_DELAY) + (uint64_t)expiryHeight) :
+                                ((newIdentity.unlockAfter < (unlockAfter + expiryHeight)) &&
+                                 !(unlockAfter > MAX_UNLOCK_DELAY && newIdentity.unlockAfter == (MAX_UNLOCK_DELAY + expiryHeight)))))
                     {
                         return true;
                     }
@@ -118,7 +133,9 @@ bool CIdentity::IsInvalidMutation(const CIdentity &newIdentity, uint32_t height,
                     // which can change the new unlock time
                     if (newIdentity.IsLocked())
                     {
-                        if ((expiryHeight + newIdentity.unlockAfter < unlockAfter))
+                        if (heightLocking ?
+                              (std::min<uint64_t>(expiryHeight ? expiryHeight : UINT32_MAX, (uint64_t)height + DEFAULT_PRE_BLOSSOM_TX_EXPIRY_DELTA) + newIdentity.unlockAfter < unlockAfter) :
+                              (expiryHeight + newIdentity.unlockAfter < unlockAfter))
                         {
                             return true;
                         }
@@ -218,10 +235,8 @@ CIdentity CIdentity::LookupIdentity(const CIdentityID &nameID, uint32_t height, 
         }
     }
 
-    if (unspentOutputs.size() || GetAddressUnspent(keyID, CScript::P2IDX, unspentNewIDX) && GetAddressUnspent(keyID, CScript::P2PKH, unspentOutputs))
+    if (unspentOutputs.size() || GetAddressUnspent(keyID, CScript::P2IDX, unspentOutputs))
     {
-        // combine searches into 1 vector
-        unspentOutputs.insert(unspentOutputs.begin(), unspentNewIDX.begin(), unspentNewIDX.end());
         CCoinsViewCache view(pcoinsTip);
 
         for (auto it = unspentOutputs.begin(); !ret.IsValid() && it != unspentOutputs.end(); it++)
@@ -263,16 +278,10 @@ CIdentity CIdentity::LookupIdentity(const CIdentityID &nameID, uint32_t height, 
             ret = CIdentity();
 
             // if we must check up to a specific height that is less than the latest height, do so
-            std::vector<CAddressIndexDbEntry> addressIndex, addressIndex2;
+            std::vector<CAddressIndexDbEntry> addressIndex;
 
-            if (GetAddressIndex(keyID, CScript::P2PKH, addressIndex, 0, height) &&
-                GetAddressIndex(keyID, CScript::P2IDX, addressIndex2, 0, height) &&
-                (addressIndex.size() || addressIndex2.size()))
+            if (GetAddressIndex(keyID, CScript::P2IDX, addressIndex, 0, height) && addressIndex.size())
             {
-                if (addressIndex2.size())
-                {
-                    addressIndex.insert(addressIndex.begin(), addressIndex2.begin(), addressIndex2.end());
-                }
                 int txIndex = 0;
                 // look from last backward to find the first valid ID
                 for (int i = addressIndex.size() - 1; i >= 0; i--)
@@ -652,12 +661,10 @@ CIdentity CIdentity::LookupFirstIdentity(const CIdentityID &idID, uint32_t *pHei
 
     CKeyID keyID(CCrossChainRPCData::GetConditionID(idID, EVAL_IDENTITY_RESERVATION));
 
-    if ((GetAddressUnspent(keyID, CScript::P2IDX, unspentNewIDX) && unspentNewIDX.size()) ||
-        (GetAddressUnspent(CCrossChainRPCData::GetConditionID(idID, EVAL_IDENTITY_ADVANCEDRESERVATION),
-                           CScript::P2IDX, unspendAdvancedIDX) && unspendAdvancedIDX.size()) ||
-        GetAddressUnspent(keyID, CScript::P2PKH, unspentOutputs))
+    if (GetAddressUnspent(keyID, CScript::P2IDX, unspentNewIDX) &&
+        GetAddressUnspent(CCrossChainRPCData::GetConditionID(idID, EVAL_IDENTITY_ADVANCEDRESERVATION), CScript::P2IDX, unspendAdvancedIDX))
     {
-        if (!unspendAdvancedIDX.size() && !unspentNewIDX.size() && !unspentOutputs.size())
+        if (!unspendAdvancedIDX.size() && !unspentNewIDX.size())
         {
             LOCK(mempool.cs);
             // if we are a PBaaS chain and it is in block 1, get it from there
@@ -1106,7 +1113,7 @@ bool ValidateSpendingIdentityReservation(const CTransaction &tx, int32_t outNum,
         {
             CIdentity signingID = CIdentity::LookupIdentity(parentID, height);
 
-            if (!signingID.IsValid())
+            if (!signingID.IsValidUnrevoked())
             {
                 return state.Error("Invalid identity or identity not found for currency mint or burn with weight change");
             }
@@ -1539,6 +1546,13 @@ bool ValidateSpendingIdentityReservation(const CTransaction &tx, int32_t outNum,
         return state.Error("Invalid identity parent of new identity registration");
     }
 
+    // the only registration builder sets the registering chain (rpc/pbaasrpc.cpp:15293); IsInvalidMutation pins any other
+    // value for the life of the identity, so refusing it cannot break a working client
+    if (newIdentity.systemID != ASSETCHAINS_CHAINID)
+    {
+        return state.Error("Invalid system ID in new identity registration");
+    }
+
     // CHECK #3 - if dupID is valid, we need to be spending it to recover. redefinition is invalid
     CTxIn idTxIn;
     uint32_t priorHeightOut;
@@ -1647,14 +1661,15 @@ bool ValidateSpendingIdentityReservation(const CTransaction &tx, int32_t outNum,
             return state.Error("Invalid identity registration - must include native currency import fee as well as registration fee.");
         }
 
+        std::map<uint160, int32_t> reserveIdx = pricingState.GetReserveMap();
+        auto feeCurIt = burnAmount.valueMap.size() ? reserveIdx.find(burnAmount.valueMap.begin()->first) : reserveIdx.end();
+
         int64_t feePaid = issuerID == ASSETCHAINS_CHAINID ?
                         rtxd.NativeFees() :
                         (burnAmount.valueMap.size() == 0 ? 0 :
-                          (burnAmount.valueMap.begin()->first == issuerID ?
-                          burnAmount.valueMap.begin()->second :
-                          (issuingCurrency.IsFractional() ?
-                          pricingState.ReserveToNative(burnAmount.valueMap.begin()->second, pricingState.GetReserveMap()[burnAmount.valueMap.begin()->first]) :
-                          0)));
+                          (burnAmount.valueMap.begin()->first == issuerID ? burnAmount.valueMap.begin()->second :
+                            (issuingCurrency.IsFractional() && feeCurIt != reserveIdx.end() ?
+                            pricingState.ReserveToNative(burnAmount.valueMap.begin()->second, feeCurIt->second) : 0)));
 
         // CHECK #4 - if blockchain referrals are not enabled or if there is no referring identity, make sure the fees of this transaction are full price for an identity,
         // all further checks only if referrals are enabled and there is a referrer
@@ -2000,11 +2015,13 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
                 }
                 newIdentity = CIdentity(p.vData[0]);
                 uint160 dummyParent;
+
                 valid = newIdentity.IsValid() &&
                         (((chainActive.ChainTimeAtOrBefore(height - 1) < PBAAS_PREMAINNET_ACTIVATION ||
-                           burnSet.count(newIdentity.GetID())) &&
-                          newIdentity.name == CleanName(newIdentity.name, dummyParent)) ||
-                         newIdentity.name == CleanName(newIdentity.name, dummyParent, true)) &&
+                            burnSet.count(newIdentity.GetID())) &&
+                        newIdentity.name == CleanName(newIdentity.name, dummyParent)) ||
+                        (newIdentity.name == CleanName(newIdentity.name, dummyParent, true) &&
+                        IsValidUTF8String(newIdentity.name))) &&
                         (advNewName.IsValid() ?
                            newIdentity.parent == advNewName.parent :
                            (newIdentity.parent == ASSETCHAINS_CHAINID ||
@@ -2164,10 +2181,12 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
     // if issuing currency is fractional, verify burn amount based on pricing state
     if (issuingCurrency.IsFractional())
     {
+        std::map<uint160, int32_t> reserveIdx = pricingState.GetReserveMap();
+        auto feeCurIt = burnAmount.valueMap.size() ? reserveIdx.find(burnAmount.valueMap.begin()->first) : reserveIdx.end();
         int64_t feePaid = burnAmount.valueMap.size() == 0 ? 0 :
-                    (burnAmount.valueMap.begin()->first == issuerID ?
-                        burnAmount.valueMap.begin()->second :
-                        pricingState.ReserveToNative(burnAmount.valueMap.begin()->second, pricingState.GetReserveMap()[burnAmount.valueMap.begin()->first]));
+                    (burnAmount.valueMap.begin()->first == issuerID ? burnAmount.valueMap.begin()->second :
+             (issuingCurrency.IsFractional() && feeCurIt != reserveIdx.end() ?
+              pricingState.ReserveToNative(burnAmount.valueMap.begin()->second, feeCurIt->second) : 0));
         if (feePaid < (referrers.size() ? (idReferredRegistrationFee - (referrers.size() * idReferralFee)) : idFullRegistrationFee))
         {
             return state.Error("Inadequate fee paid for ID registration");
@@ -2178,10 +2197,19 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
 
     if (advancedIdentity)
     {
+        if (IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) &&
+            newIdentity.name.find('\0') != std::string::npos)
+        {
+            return state.Error("Invalid name characters specified in identity registration");
+        }
         cleanName = CleanName(newIdentity.name, parentID, isPBaaS, false);
         if (cleanName.empty())
         {
             return state.Error("Invalid name characters specified in identity registration");
+        }
+        if (!IsValidUTF8String(cleanName))
+        {
+            return state.Error("Invalid, non-unicode scalar name characters specified in identity registration");
         }
         std::vector<unsigned char> base58Vec;
         if (DecodeBase58Check(cleanName, base58Vec) && base58Vec.size() > 20)
@@ -2190,8 +2218,6 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
         }
     }
 
-    int commitmentHeight = 0;
-
     LOCK2(cs_main, mempool.cs);
 
     CCommitmentHash ch;
@@ -2199,40 +2225,20 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
 
     {
         // from here, we must spend a matching name commitment
-        std::map<uint256, std::pair<uint256, CTransaction>> txMap;
-        uint256 hashBlk;
         for (auto &oneTxIn : tx.vin)
         {
-            CTransaction sourceTx;
-            auto sourceTxIt = txMap.find(oneTxIn.prevout.hash);
-            if (sourceTxIt == txMap.end() && !myGetTransaction(oneTxIn.prevout.hash, sourceTx, hashBlk))
+            // resolve the spent output from the mempool or the UTXO set, loading from the block store only
+            // within the per-transaction budget; an input this cannot resolve is not the commitment, and
+            // the inputs check refuses the transaction if it is really missing
+            CTxOut sourceOut;
+            if (!GetSpentOutput(oneTxIn.prevout, sourceOut, PrecheckTxContext().parentLoads, MAX_PRECHECK_PARENT_LOADS))
             {
-                //LogPrintf("Cannot access input from output %u of transaction %s in transaction %s\n", oneTxIn.prevout.n, oneTxIn.prevout.hash.GetHex().c_str(), tx.GetHash().GetHex().c_str());
-                //printf("Cannot access input from output %u of transaction %s in transaction %s\n", oneTxIn.prevout.n, oneTxIn.prevout.hash.GetHex().c_str(), tx.GetHash().GetHex().c_str());
-                return state.Error("Cannot access input");
-            }
-            else if (sourceTxIt != txMap.end())
-            {
-                hashBlk = sourceTxIt->second.first;
-                sourceTx = sourceTxIt->second.second;
-            }
-            else
-            {
-                txMap[oneTxIn.prevout.hash] = {hashBlk, sourceTx};
-            }
-
-            if (oneTxIn.prevout.n >= sourceTx.vout.size())
-            {
-                //extern void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry);
-                //UniValue uniTx;
-                //TxToJSON(tx, uint256(), uniTx);
-                //printf("%s\n", uniTx.write(1, 2).c_str());
-                return state.Error("Input index out of range");
+                continue;
             }
 
             COptCCParams p;
             if (idx == -1 &&
-                sourceTx.vout[oneTxIn.prevout.n].scriptPubKey.IsPayToCryptoCondition(p) &&
+                sourceOut.scriptPubKey.IsPayToCryptoCondition(p) &&
                 p.IsValid() &&
                 p.evalCode == EVAL_IDENTITY_COMMITMENT &&
                 p.vData.size())
@@ -2240,10 +2246,9 @@ bool PrecheckIdentityReservation(const CTransaction &tx, int32_t outNum, CValida
                 idx = oneTxIn.prevout.n;
                 ::FromVector(p.vData[0], ch);
 
-                BlockMap::iterator commitmentBlkIt;
-                if (hashBlk.IsNull() ||
-                    (commitmentBlkIt = mapBlockIndex.find(hashBlk)) == mapBlockIndex.end() ||
-                    !chainActive.Contains(commitmentBlkIt->second))
+                // the commitment must be confirmed before the name is revealed; one still in the mempool is not.
+                // Whether its block is on the active chain is the inputs check's question, not this one's
+                if (mempool.exists(oneTxIn.prevout.hash))
                 {
                     return state.Error("Invalid commitment reference");
                 }
@@ -2451,181 +2456,28 @@ bool PrecheckCurrencyState(const CTransaction &tx, int32_t outNum, CValidationSt
     return true;
 }
 
-bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidationState &state, uint32_t height)
+class CIDPrecheckData
 {
-    AssertLockHeld(cs_main);
+public:
+    enum {
+        FLAG_SPENDS_ID = 1,
+        FLAG_NEW_REGISTRATION = 2,
+        FLAG_IMPORTED = 4,
+        FLAGS_AUTHORIZED = (FLAG_SPENDS_ID + FLAG_NEW_REGISTRATION + FLAG_IMPORTED)
+    };
 
-    bool validReservation = false;
-    bool validIdentity = false;
-    bool validImport = false;
-    bool idMayBeImported = true;
-    bool validSourceSysImport = false;
-    bool validCrossChainImport = false;
+    std::map<uint160,std::tuple<int,uint32_t>> idOutputFlagsIdentity;
+    std::vector<uint160> idOutputNums;
+    int importOutputsStart;
+    int numImportOutputs;
+    CIDPrecheckData() : importOutputsStart(-1), numImportOutputs(-1) {}
+};
 
-    CNameReservation nameRes;
-    CAdvancedNameReservation advNameRes;
-    CIdentity identity;
-    CCrossChainImport cci;
+static LRUCache<std::tuple<uint256, uint32_t, uint256>, CIDPrecheckData> cachedIDPrecheckData(64);
 
-    COptCCParams p, identityP;
-
-    uint32_t networkVersion = CConstVerusSolutionVector::GetVersionByHeight(height);
-    bool isPBaaS = networkVersion >= CActivationHeight::ACTIVATE_PBAAS; // this is only PBaaS differences, not Verus Vault
-    bool advancedIdentity = networkVersion >= CActivationHeight::ACTIVATE_VERUSVAULT;
-    bool isCoinbase = tx.IsCoinBase();
-    bool isInSync = chainActive.Height() >= (height - 1);
-
-    for (int i = 0; i < tx.vout.size(); i++)
-    {
-        CIdentity checkIdentity;
-        auto &output = tx.vout[i];
-        bool isSmartOutput = output.scriptPubKey.IsPayToCryptoCondition(p);
-        if (isSmartOutput &&
-            (!advancedIdentity || p.AsVector().size() < CScript::MAX_SCRIPT_ELEMENT_SIZE) &&
-            p.IsValid(isPBaaS, height) &&
-            p.version >= COptCCParams::VERSION_V3 &&
-            p.vData.size() > 1)
-        {
-            switch (p.evalCode)
-            {
-                case EVAL_IDENTITY_RESERVATION:
-                {
-                    nameRes = CNameReservation(p.vData[0]);
-                    if (!nameRes.IsValid() || ::AsVector(nameRes) != p.vData[0])
-                    {
-                        return state.Error("Invalid identity reservation");
-                    }
-                    // twice through makes it invalid
-                    if (!(isPBaaS && isCoinbase && height == 1) && validReservation)
-                    {
-                        return state.Error("Invalid multiple identity reservations on one transaction");
-                    }
-                    validReservation = true;
-                }
-                break;
-
-                case EVAL_IDENTITY_ADVANCEDRESERVATION:
-                {
-                    advNameRes = CAdvancedNameReservation(p.vData[0]);
-                    if (!advNameRes.IsValid() || ::AsVector(advNameRes) != p.vData[0])
-                    {
-                        return state.Error("Invalid identity reservation");
-                    }
-                    // twice through makes it invalid
-                    if (!(isPBaaS && isCoinbase && height == 1) && validReservation)
-                    {
-                        return state.Error("Invalid multiple identity reservations on one transaction");
-                    }
-                    validReservation = true;
-                }
-                break;
-
-                case EVAL_IDENTITY_PRIMARY:
-                {
-                    checkIdentity = CIdentity(p.vData[0]);
-                    if (!(IsVerusActive() && PBAAS_TESTMODE && chainActive.ChainTimeAtOrBefore(height - 1) < PBAAS_TESTNET_IDENTITY_START_CHECKSER) &&
-                        (!checkIdentity.IsValid() ||
-                         ::AsVector(checkIdentity) != p.vData[0]))
-                    {
-                        return state.Error("Invalid identity on transaction output " + std::to_string(i));
-                    }
-
-                    if (isPBaaS && isInSync)
-                    {
-                        std::set<uint160> primaryDests;
-                        for (auto &oneDest : checkIdentity.primaryAddresses)
-                        {
-                            if (oneDest.which() == COptCCParams::ADDRTYPE_PK ||
-                                oneDest.which() == COptCCParams::ADDRTYPE_PKH)
-                            {
-                                primaryDests.insert(GetDestinationID(oneDest));
-                            }
-                        }
-                        if (primaryDests.size() != checkIdentity.primaryAddresses.size())
-                        {
-                            if (!PBAAS_TESTMODE ||
-                                chainActive.ChainTimeAtOrBefore(height - 1) >= PBAAS_TESTFORK_TIME)
-                            {
-                                return state.Error("Duplicate or invalid primary address in identity " + ConnectedChains.GetFriendlyIdentityName(checkIdentity));
-                            }
-                        }
-                    }
-
-                    // twice through used to make it invalid
-                    if (!advancedIdentity && validIdentity)
-                    {
-                        return state.Error("Invalid multiple identity definitions on one transaction");
-                    }
-
-                    if (i == outNum)
-                    {
-                        identityP = p;
-                        identity = checkIdentity;
-                        CDataStream ss(SER_DISK, PROTOCOL_VERSION);
-                        if (GetSerializeSize(ss, CReserveTransfer(CReserveTransfer::IDENTITY_EXPORT + CReserveTransfer::VALID + CReserveTransfer::CROSS_SYSTEM,
-                                                 CCurrencyValueMap(std::vector<uint160>({ASSETCHAINS_CHAINID}), std::vector<int64_t>({1})),
-                                                 ASSETCHAINS_CHAINID,
-                                                 0,
-                                                 checkIdentity.GetID(),
-                                                 CTransferDestination(CTransferDestination::DEST_FULLID,
-                                                 ::AsVector(checkIdentity),
-                                                 checkIdentity.GetID()))) > (CScript::MAX_SCRIPT_ELEMENT_SIZE - 128))
-                        {
-                            return state.Error("Serialized identity is too large");
-                        }
-                    }
-                    validIdentity = true;
-                }
-                break;
-
-                case EVAL_CROSSCHAIN_IMPORT:
-                {
-                    cci = CCrossChainImport(p.vData[0]);
-                    if (!cci.IsValid())
-                    {
-                        return state.Error("Invalid import on transaction output " + std::to_string(i));
-                    }
-
-                    // if identity comes before an import and we're not on block 1, the import can't be source of validation
-                    if (height != 1 &&
-                        (identity.IsValid() ||
-                         cci.IsDefinitionImport()))
-                    {
-                        idMayBeImported = false;
-                    }
-
-                    // twice through makes it invalid
-                    if (!(isPBaaS && (height == 1 || cci.IsDefinitionImport())) && (validSourceSysImport || (validImport && !cci.IsSourceSystemImport())))
-                    {
-                        return state.Error("Invalid multiple cross-chain imports on one transaction");
-                    }
-                    else if (cci.IsSourceSystemImport())
-                    {
-                        validSourceSysImport = true;
-                    }
-                    else if (cci.sourceSystemID != ASSETCHAINS_CHAINID)
-                    {
-                        validCrossChainImport = true;
-                    }
-
-                    validImport = true;
-                }
-                break;
-            }
-        }
-        else if (advancedIdentity && isSmartOutput && !p.IsValid(isPBaaS, height))
-        {
-            return state.Error("Invalid smart transaction output");
-        }
-    }
-
-    if (!validIdentity && identity.IsValid())
-    {
-        return state.Error("Invalid identity definition");
-    }
-
+bool VerifyIdentityOutput(const CTransaction &tx, int32_t outNum, const CIdentity &identity, const COptCCParams &p, bool isPBaaS, bool advancedIdentity, CValidationState &state)
+{
     CIdentityID idID = identity.GetID();
-    p = identityP;
 
     if (advancedIdentity)
     {
@@ -2666,15 +2518,13 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
 
         // we need to have at least 2 of 3 authority spend conditions mandatory at a top level for any primary ID output
         bool revocation = false, recovery = false;
-        bool primaryValid = false, revocationValid = false, recoveryValid = false;
+        bool revocationValid = false, recoveryValid = false;
         bool isRevoked = identity.IsRevoked();
-        for (auto dest : p.vKeys)
-        {
-            if (dest.which() == COptCCParams::ADDRTYPE_ID && idID == GetDestinationID(dest))
-            {
-                primaryValid = true;
-            }
-        }
+
+        bool primaryValid = p.m == 1 && p.n == 1 && p.vKeys.size() == 1 &&
+                            p.vKeys[0].which() == COptCCParams::ADDRTYPE_ID &&
+                            idID == GetDestinationID(p.vKeys[0]);
+
         if (!isRevoked && !primaryValid)
         {
             std::string errorOut = "Primary identity output condition of \"" + identity.name + "\" is neither revoked nor spendable by self";
@@ -2846,51 +2696,335 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
             }
         }
     }
+    return true;
+}
 
-    extern uint160 VERUS_CHAINID;
-    extern std::string VERUS_CHAINNAME;
+bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidationState &state, uint32_t height)
+{
+    AssertLockHeld(cs_main);
 
-    // compare commitment without regard to case or other textual transformations that are irrelevant to matching
-    uint160 parentID = advNameRes.IsValid() ? advNameRes.parent : ConnectedChains.ThisChain().GetID();
-    if (isPBaaS && identity.GetID() == ASSETCHAINS_CHAINID && IsVerusActive())
+    bool validReservation = false;
+    bool validImport = false;
+    bool validSourceSysImport = false;
+    bool crossChainImport = false;
+
+    COptCCParams p;
+
+    uint32_t networkVersion = CConstVerusSolutionVector::GetVersionByHeight(height);
+    bool isPBaaS = networkVersion >= CActivationHeight::ACTIVATE_PBAAS; // this is only PBaaS differences, not Verus Vault
+    bool advancedIdentity = networkVersion >= CActivationHeight::ACTIVATE_VERUSVAULT;
+    bool isCoinbase = tx.IsCoinBase();
+    bool isInSync = chainActive.Height() >= (height - 1);
+
+    // non block 1 invariants -
+    // an ID output must be authorized by one of the following:
+    //  new registration - only one allowed per transaction and cannot be combined with import (except block 1)
+    //  import from other system - multiple IDs OK, 1 import per tx, must be in cross-system import's outputs, can't combine w/registration
+    //  spends the same ID on an input - multiple allowed, can't combine with registration or import
+
+    CIDPrecheckData precheckData;
+    CCrossChainImport cci;
+    CNameReservation nameRes;
+    CAdvancedNameReservation advNameRes;
+
+    CBlockIndex *pKeyIndex = chainActive.ChainIndexAtOrBefore(height - 1);
+    std::tuple<uint256, uint32_t, uint256> cacheKey(pKeyIndex ? pKeyIndex->GetBlockHash() : uint256(), height, tx.GetHash());
+    if (height <= 1 || !cachedIDPrecheckData.Get(cacheKey, precheckData))
     {
-        parentID.SetNull();
+        uint160 lastIdentityID;
+        precheckData.idOutputNums.resize(tx.vout.size());
+        for (int i = 0; i < tx.vout.size(); i++)
+        {
+            CIdentity outputIdentity;
+            bool isSmartOutput = tx.vout[i].scriptPubKey.IsPayToCryptoCondition(p);
+            if (isSmartOutput &&
+                p.IsValid())
+            {
+                if ((!advancedIdentity || p.AsVector().size() < CScript::MAX_SCRIPT_ELEMENT_SIZE) &&
+                     p.IsValid(isPBaaS, height) &&
+                     p.version >= COptCCParams::VERSION_V3 &&
+                     p.vData.size() > 1)
+                {
+                    switch (p.evalCode)
+                    {
+                        case EVAL_IDENTITY_RESERVATION:
+                        {
+                            if (validImport)
+                            {
+                                return state.Error("Invalid identity reservation on import transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            // determine if this is for a specific ID and set its flag
+                            nameRes = CNameReservation(p.vData[0]);
+                            if (!nameRes.IsValid() || ::AsVector(nameRes) != p.vData[0])
+                            {
+                                return state.Error("Invalid identity reservation " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                            // only one valid reservation per output allowed
+                            if (!(isPBaaS && isCoinbase && height == 1) && validReservation)
+                            {
+                                return state.Error("Invalid multiple identity reservations on one transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            uint160 parentID = ConnectedChains.ThisChain().GetID();
+                            if (isPBaaS && lastIdentityID == ASSETCHAINS_CHAINID && IsVerusActive())
+                            {
+                                parentID.SetNull();
+                            }
+                            if (!lastIdentityID.IsNull() &&
+                                (CIdentity::GetID(nameRes.name, parentID) == lastIdentityID))
+                            {
+                                std::get<1>(precheckData.idOutputFlagsIdentity[lastIdentityID]) |= CIDPrecheckData::FLAG_NEW_REGISTRATION;
+                                validReservation = true;
+                            }
+                            else
+                            {
+                                return state.Error("Invalid identity reservation on transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                        }
+                        break;
+
+                        case EVAL_IDENTITY_ADVANCEDRESERVATION:
+                        {
+                            if (validImport)
+                            {
+                                return state.Error("Invalid identity reservation output on import transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            // determine if this is for a specific ID and set its flag
+                            advNameRes = CAdvancedNameReservation(p.vData[0]);
+                            if (!advNameRes.IsValid() || ::AsVector(advNameRes) != p.vData[0])
+                            {
+                                return state.Error("Invalid identity reservation");
+                            }
+                            // twice through makes it invalid
+                            if (!(isPBaaS && isCoinbase && height == 1) && validReservation)
+                            {
+                                return state.Error("Invalid multiple identity reservations on one transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                            uint160 parentID = advNameRes.parent;
+                            if (isPBaaS && lastIdentityID == ASSETCHAINS_CHAINID && IsVerusActive())
+                            {
+                                parentID.SetNull();
+                            }
+                            if (!lastIdentityID.IsNull() &&
+                                (CIdentity::GetID(advNameRes.name, parentID) == lastIdentityID))
+                            {
+                                std::get<1>(precheckData.idOutputFlagsIdentity[lastIdentityID]) |= CIDPrecheckData::FLAG_NEW_REGISTRATION;
+                                validReservation = true;
+                            }
+                            else
+                            {
+                                return state.Error("Invalid identity reservation on transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                        }
+                        break;
+
+                        case EVAL_IDENTITY_PRIMARY:
+                        {
+                            if (validImport && (i < precheckData.importOutputsStart || i >= (precheckData.importOutputsStart + precheckData.numImportOutputs)))
+                            {
+                                return state.Error("Invalid identity output on import transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                            outputIdentity = CIdentity(p.vData[0]);
+                            if (!(IsVerusActive() && PBAAS_TESTMODE && chainActive.ChainTimeAtOrBefore(height - 1) < PBAAS_TESTNET_IDENTITY_START_CHECKSER) &&
+                                (!outputIdentity.IsValid() ||
+                                ::AsVector(outputIdentity) != p.vData[0]))
+                            {
+                                return state.Error("Invalid identity on transaction output " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            if (IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) &&
+                                !outputIdentity.HasTokenizedControl() &&
+                                outputIdentity.IsRevoked() &&
+                                outputIdentity.recoveryAuthority == outputIdentity.GetID())
+                            {
+                                return state.Error("Irrecoverable identity on new transaction output " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            if (isPBaaS && isInSync)
+                            {
+                                std::set<uint160> primaryDests;
+                                for (auto &oneDest : outputIdentity.primaryAddresses)
+                                {
+                                    if (oneDest.which() == COptCCParams::ADDRTYPE_PK ||
+                                        oneDest.which() == COptCCParams::ADDRTYPE_PKH)
+                                    {
+                                        primaryDests.insert(GetDestinationID(oneDest));
+                                    }
+                                }
+                                if (primaryDests.size() != outputIdentity.primaryAddresses.size())
+                                {
+                                    if (!PBAAS_TESTMODE ||
+                                        chainActive.ChainTimeAtOrBefore(height - 1) >= PBAAS_TESTFORK_TIME)
+                                    {
+                                        return state.Error("Duplicate or invalid primary address in identity " + ConnectedChains.GetFriendlyIdentityName(outputIdentity));
+                                    }
+                                }
+                            }
+
+                            // twice through used to make it invalid
+                            if (!advancedIdentity && !lastIdentityID.IsNull())
+                            {
+                                return state.Error("Invalid multiple identity definitions on one transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            CDataStream ss(SER_DISK, PROTOCOL_VERSION);
+                            if (GetSerializeSize(ss, CReserveTransfer(CReserveTransfer::IDENTITY_EXPORT + CReserveTransfer::VALID + CReserveTransfer::CROSS_SYSTEM,
+                                                    CCurrencyValueMap(std::vector<uint160>({ASSETCHAINS_CHAINID}), std::vector<int64_t>({1})),
+                                                    ASSETCHAINS_CHAINID,
+                                                    0,
+                                                    outputIdentity.GetID(),
+                                                    CTransferDestination(CTransferDestination::DEST_FULLID,
+                                                    ::AsVector(outputIdentity),
+                                                    outputIdentity.GetID()))) > (CScript::MAX_SCRIPT_ELEMENT_SIZE - 128))
+                            {
+                                return state.Error("Serialized identity is too large " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            if (precheckData.idOutputFlagsIdentity.count(outputIdentity.GetID()))
+                            {
+                                return state.Error("Duplicate identity output on transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                            if (!VerifyIdentityOutput(tx, i, outputIdentity, p, isPBaaS, advancedIdentity, state))
+                            {
+                                return false;
+                            }
+                            lastIdentityID = outputIdentity.GetID();
+                            precheckData.idOutputFlagsIdentity.insert({outputIdentity.GetID(), {i, validImport ? CIDPrecheckData::FLAG_IMPORTED : 0}});
+                            precheckData.idOutputNums[i] = outputIdentity.GetID();
+                        }
+                        break;
+
+                        case EVAL_CROSSCHAIN_IMPORT:
+                        {
+                            // determine ranges of outputs wrt imports and other IDs set bits appropriately for imported IDs, set appropriate flag
+                            cci = CCrossChainImport(p.vData[0]);
+                            CCrossChainExport ccx;
+                            CCrossChainImport sysCCI;
+                            CPBaaSNotarization importNotarization;
+                            int32_t sysCCIOut = -1, notarizationOut = -1, eOutStart = -1, eOutEnd = -1;
+                            std::vector<CReserveTransfer> reserveTransfers;
+                            if (!cci.IsValid())
+                            {
+                                return state.Error("Invalid import on transaction output " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            // if identity comes before an import and we're not on block 1 or a currency definition, considered invalid
+                            if (height != 1 && (!lastIdentityID.IsNull() && !cci.IsDefinitionImport() && !cci.IsSourceSystemImport() && cci.sourceSystemID != ASSETCHAINS_CHAINID))
+                            {
+                                return state.Error("Invalid non-imported identity output and import on one transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+
+                            // two imports of IDs on one transaction are rejected
+                            if (!(isPBaaS && (height == 1 || cci.IsDefinitionImport())) && (validSourceSysImport || (crossChainImport && !cci.IsSourceSystemImport())))
+                            {
+                                return state.Error("Invalid multiple cross-chain imports on one transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                            }
+                            else if (!cci.IsDefinitionImport() && cci.IsSourceSystemImport())
+                            {
+                                validSourceSysImport = true;
+                                continue;
+                            }
+                            else if (cci.IsDefinitionImport())
+                            {
+                                crossChainImport = true;
+                                continue;
+                            }
+                            else if (cci.sourceSystemID != ASSETCHAINS_CHAINID)
+                            {
+                                crossChainImport = true;
+
+                                // we just need to make sure we are in the range of the import
+                                if (cci.GetImportInfo(tx, height, i, ccx, sysCCI, sysCCIOut, importNotarization, notarizationOut, eOutStart, eOutEnd, reserveTransfers, state))
+                                {
+                                    if (eOutEnd == -1 || ((precheckData.importOutputsStart = eOutEnd + 1) + (precheckData.numImportOutputs = cci.numOutputs)) > tx.vout.size())
+                                    {
+                                        return state.Error("Invalid import on identity output transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                                    }
+                                    validImport = true;
+                                }
+                                else
+                                {
+                                    return false;
+                                }
+                            }
+                            else
+                            {
+                                crossChainImport = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (advancedIdentity && isSmartOutput && !p.IsValid(isPBaaS, height))
+                {
+                    return state.Error("Invalid smart transaction output" + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                }
+            }
+            else
+            {
+                p = COptCCParams();
+            }
+        }
+
+        // loop through all identities, and get a set that we must prove through spending the same
+        // then loop through inputs until that set is satisfied
+        std::set<uint160> unauthorizedIDs;
+        for (const auto &oneID : precheckData.idOutputFlagsIdentity)
+        {
+            if ((std::get<1>(oneID.second) & CIDPrecheckData::FLAGS_AUTHORIZED) == 0)
+            {
+                unauthorizedIDs.insert(oneID.first);
+            }
+        }
+        if (unauthorizedIDs.size())
+        {
+            // if we made it to here without an early, authorized flag, we must determine that we are spending a matching identity, and if so, all is fine so far
+            LOCK(mempool.cs);
+            for (const auto &input : tx.vin)
+            {
+                // resolve the spent output from the mempool or the UTXO set, loading from the block store only
+                // within the per-transaction budget; an input this cannot resolve is not the identity being spent,
+                // and the inputs check refuses the transaction if it is really missing
+                CTxOut inOut;
+                if (!input.prevout.hash.IsNull() &&
+                    GetSpentOutput(input.prevout, inOut, PrecheckTxContext().parentLoads, MAX_PRECHECK_PARENT_LOADS))
+                {
+                    CIdentity tmpIdentity;
+                    uint160 idID;
+                    if (inOut.scriptPubKey.IsPayToCryptoCondition(p) &&
+                        p.IsValid() &&
+                        p.evalCode == EVAL_IDENTITY_PRIMARY &&
+                        p.vData.size() > 1 &&
+                        (tmpIdentity = CIdentity(p.vData[0])).IsValid() &&
+                        unauthorizedIDs.count((idID = tmpIdentity.GetID())))
+                    {
+                        std::get<1>(precheckData.idOutputFlagsIdentity[idID]) |= CIDPrecheckData::FLAG_SPENDS_ID;
+                        unauthorizedIDs.erase(idID);
+                        if (!unauthorizedIDs.size())
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (height > 1)
+        {
+            cachedIDPrecheckData.Put(cacheKey, precheckData);
+        }
     }
-    if (validReservation &&
-        ((advNameRes.IsValid() && identity.GetID(advNameRes.name, parentID) == identity.GetID()) ||
-         (identity.GetID(nameRes.name, parentID) == identity.GetID())))
+
+    if (precheckData.idOutputNums[outNum].IsNull() ||
+        !precheckData.idOutputFlagsIdentity.count(precheckData.idOutputNums[outNum]))
+    {
+        return state.Error("Invalid cached precheck data for identity output, transaction: " + tx.GetHash().GetHex());
+    }
+    else if (std::get<1>(precheckData.idOutputFlagsIdentity[precheckData.idOutputNums[outNum]]) & CIDPrecheckData::FLAGS_AUTHORIZED)
     {
         return true;
-    }
-
-    // if we made it to here without an early, positive exit, we must determine that we are spending a matching identity, and if so, all is fine so far
-    CTransaction inTx;
-    uint256 blkHash;
-    LOCK(mempool.cs);
-    for (auto &input : tx.vin)
-    {
-        // first time through may be null
-        if (!input.prevout.hash.IsNull() && (input.prevout.hash == inTx.GetHash() || myGetTransaction(input.prevout.hash, inTx, blkHash)))
-        {
-            CIdentity tmpIdentity;
-            if (input.prevout.n >= inTx.vout.size())
-            {
-                return state.Error("Invalid, malformed transaction");
-            }
-            if (inTx.vout[input.prevout.n].scriptPubKey.IsPayToCryptoCondition(p) &&
-                p.IsValid() &&
-                p.evalCode == EVAL_IDENTITY_PRIMARY &&
-                p.vData.size() > 1 &&
-                (tmpIdentity = CIdentity(p.vData[0])).IsValid() &&
-                idID == tmpIdentity.GetID())
-            {
-                return true;
-            }
-        }
-        else if (!input.prevout.hash.IsNull())
-        {
-            return state.Error("Failure to retrieve input transaction");
-        }
     }
 
     if (isPBaaS)
@@ -2925,14 +3059,15 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                     if (i == outNum)
                     {
                         bool knownCapped = false;
-                        if (ConnectedChains.FirstNotaryChain().IsValid() &&
-                            IsValidBlockOneCoinbase(tx.vout, ConnectedChains.FirstNotaryChain(), ConnectedChains.ThisChain(), state, knownCapped))
+                        const CRPCChainData notaryChain = ConnectedChains.FirstNotaryChain();
+                        if (notaryChain.IsValid() &&
+                            IsValidBlockOneCoinbase(tx.vout, notaryChain, ConnectedChains.ThisChain(), state, knownCapped, chainActive.ChainTimeAtOrBefore(height)))
                         {
                             return true;
                         }
                         else
                         {
-                            return state.Error("Invalid block 1 coinbase");
+                            return false;
                         }
                     }
                     else
@@ -2945,12 +3080,6 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
             {
                 return state.Error("Invalid ID minting in block 1");
             }
-        }
-        else if (idMayBeImported && validCrossChainImport)
-        {
-            // AddReserveTransferImportOutputs ensures that we are importing IDs from a source system that can send us these IDs
-            // look for its action when checking a curTransfer with IsIdentityExport()
-            return true;
         }
     }
 
@@ -2992,7 +3121,7 @@ CIdentity GetOldIdentity(const CTransaction &spendingTx, uint32_t nIn, CTransact
     return oldIdentity;
 }
 
-bool ValidateIdentitySpendMutation(Eval* eval, const CTransaction &spendingTx, const CIdentity &oldIdentity, const CIdentity &newIdentity)
+bool ValidateIdentitySpendMutation(Eval* eval, const CTransaction &spendingTx, const CIdentity &oldIdentity, const CIdentity &newIdentity, uint32_t height)
 {
     uint160 idID = oldIdentity.GetID();
     CCurrencyDefinition matchingCurDef;
@@ -3006,11 +3135,12 @@ bool ValidateIdentitySpendMutation(Eval* eval, const CTransaction &spendingTx, c
     }
 
     bool isCurrencyDef = matchingCurDef.IsValid() && matchingCurDef.GetID() == idID;
+    bool isCurrencyFlagRepair = CIdentity::IdentityNeedsCurrencyFlag(oldIdentity, height) && newIdentity.HasActiveCurrency();
 
     if ((oldIdentity.HasActiveCurrency() && !newIdentity.HasActiveCurrency()) ||
         (oldIdentity.HasTokenizedControl() && !newIdentity.HasTokenizedControl()) ||
         (!isCurrencyDef &&
-            (oldIdentity.HasActiveCurrency() != newIdentity.HasActiveCurrency() ||
+            ((oldIdentity.HasActiveCurrency() != newIdentity.HasActiveCurrency() && !isCurrencyFlagRepair) ||
             oldIdentity.HasTokenizedControl() != newIdentity.HasTokenizedControl())) ||
         (isCurrencyDef && !matchingCurDef.IsNFTToken() && newIdentity.HasTokenizedControl()))
     {
@@ -3050,7 +3180,7 @@ bool ValidateIdentityPrimary(struct CCcontract_info *cp, Eval* eval, const CTran
         return eval->Error("Invalid identity modification");
     }
 
-    if (!ValidateIdentitySpendMutation(eval, spendingTx, oldIdentity, newIdentity))
+    if (!ValidateIdentitySpendMutation(eval, spendingTx, oldIdentity, newIdentity, height))
     {
         return eval->Error("Invalid ID currency state modification");
     }
@@ -3122,7 +3252,7 @@ bool ValidateIdentityRevoke(struct CCcontract_info *cp, Eval* eval, const CTrans
         return eval->Error("Cannot revoke an identity with self as the recovery authority");
     }
 
-    if (!ValidateIdentitySpendMutation(eval, spendingTx, oldIdentity, newIdentity))
+    if (!ValidateIdentitySpendMutation(eval, spendingTx, oldIdentity, newIdentity, height))
     {
         return eval->Error("Invalid ID currency state modification");
     }
@@ -3144,7 +3274,8 @@ bool ValidateIdentityRevoke(struct CCcontract_info *cp, Eval* eval, const CTrans
     if (!fulfilled)
     {
         if (!oldIdentity.HasActiveCurrency() &&
-            newIdentity.HasActiveCurrency())
+            newIdentity.HasActiveCurrency() &&
+            !CIdentity::IdentityNeedsCurrencyFlag(oldIdentity, height))
         {
             return eval->Error("Missing revocation signature. All authorities must sign for currency or token definition");
         }
@@ -3271,7 +3402,7 @@ bool ValidateIdentityRecover(struct CCcontract_info *cp, Eval* eval, const CTran
         return eval->Error("Invalid identity modification");
     }
 
-    if (!ValidateIdentitySpendMutation(eval, spendingTx, oldIdentity, newIdentity))
+    if (!ValidateIdentitySpendMutation(eval, spendingTx, oldIdentity, newIdentity, height))
     {
         return eval->Error("Invalid ID currency state modification");
     }
@@ -3292,7 +3423,10 @@ bool ValidateIdentityRecover(struct CCcontract_info *cp, Eval* eval, const CTran
 
     // before we start conditioning decisions on fulfilled status,
     // check to see if it has been fulfilled by using a control token/NFT
-    if (!fulfilled && !oldIdentity.HasActiveCurrency() && newIdentity.HasActiveCurrency())
+      if (!fulfilled &&
+          !oldIdentity.HasActiveCurrency() &&
+          newIdentity.HasActiveCurrency() &&
+          !CIdentity::IdentityNeedsCurrencyFlag(oldIdentity, height))
     {
         return eval->Error("Missing recovery signature. All authorities must sign for currency or token definition");
     }
@@ -3330,6 +3464,12 @@ bool ValidateIdentityRecover(struct CCcontract_info *cp, Eval* eval, const CTran
             CIdentity recoveryIdentity = oldIdentity.recoveryAuthority == identityID ? oldIdentity : CIdentity::LookupIdentity(oldIdentity.recoveryAuthority, height);
             CIdentity revocationIdentity = oldIdentity.revocationAuthority == identityID ? oldIdentity : CIdentity::LookupIdentity(oldIdentity.revocationAuthority, height);
 
+            bool heightLocking = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height));
+            bool recoveryUsable = recoveryIdentity.IsValidUnrevoked() &&
+                                (oldIdentity.recoveryAuthority == identityID || !(heightLocking ? recoveryIdentity.IsLocked(height - 1) : recoveryIdentity.IsLocked()));
+            bool revocationUsable = revocationIdentity.IsValidUnrevoked() &&
+                                    (oldIdentity.revocationAuthority == identityID || !(heightLocking ? revocationIdentity.IsLocked(height - 1) : revocationIdentity.IsLocked()));
+
             std::set<CTxDestination> recoverySigDests = recoveryIdentity.IdentityPrimaryAddressKeySet();
             std::set<CTxDestination> revocationSigDests = revocationIdentity.IdentityPrimaryAddressKeySet();
             std::set<CTxDestination> primarySigDests = oldIdentity.IdentityPrimaryAddressKeySet();
@@ -3344,11 +3484,11 @@ bool ValidateIdentityRecover(struct CCcontract_info *cp, Eval* eval, const CTran
                 {
                     CPubKey thisKey;
                     thisKey.Set(keySig.second.pubKeyData.begin(), keySig.second.pubKeyData.end());
-                    if (recoveryIdentity.IsValid() && recoverySigDests.count(thisKey.GetID()))
+                    if (recoveryUsable && recoverySigDests.count(thisKey.GetID()))
                     {
                         recSigsValid++;
                     }
-                    if (revocationIdentity.IsValid() && revocationSigDests.count(thisKey.GetID()))
+                    if (revocationUsable && revocationSigDests.count(thisKey.GetID()))
                     {
                         revSigsValid++;
                     }
@@ -3357,12 +3497,12 @@ bool ValidateIdentityRecover(struct CCcontract_info *cp, Eval* eval, const CTran
                         priSigsValid++;
                     }
                 }
-                if (!recoveryIdentity.IsValid() || recSigsValid < recoveryIdentity.minSigs)
+                if (!recoveryUsable || recSigsValid < recoveryIdentity.minSigs)
                 {
                     fulfilled = false;
                 }
                 // one of the three authorities must be satisfied if no token fulfilled, or we should fail
-                if ((!revocationIdentity.IsValid() || revSigsValid < revocationIdentity.minSigs) && priSigsValid < oldIdentity.minSigs)
+                if ((!revocationUsable || revSigsValid < revocationIdentity.minSigs) && priSigsValid < oldIdentity.minSigs)
                 {
                     return eval->Error("Neither valid authority signature nor token authorization for ID update");
                 }
@@ -3567,7 +3707,7 @@ bool ValidateIdentityCommitment(struct CCcontract_info *cp, Eval* eval, const CT
     {
         printf("%s: error getting transaction %s to spend\n", __func__, spendingTx.vin[nIn].prevout.hash.GetHex().c_str());
         LogPrintf("%s: error getting transaction %s to spend\n", __func__, spendingTx.vin[nIn].prevout.hash.GetHex().c_str());
-        return false;
+        return eval->Invalid("cannot get transaction to spend for identity commitment");
     }
 
     return true;

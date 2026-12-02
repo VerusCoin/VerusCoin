@@ -29,6 +29,14 @@
 #include "pbaas/shuffle_compat.h"
 #endif
 
+#ifndef SATOSHIDEN
+#define SATOSHIDEN ((uint64_t)100000000L)
+#endif
+
+#ifndef KOMODO_ASSETCHAIN_MAXLEN
+#define KOMODO_ASSETCHAIN_MAXLEN 65
+#endif
+
 template<typename RAIterator, typename RNG>
 void pbaas_shuffle(RAIterator first, RAIterator last, RNG&& rng)
 {
@@ -39,7 +47,7 @@ void pbaas_shuffle(RAIterator first, RAIterator last, RNG&& rng)
 #endif
 }
 
-static const int DEFAULT_RPC_TIMEOUT=900;
+static const int DEFAULT_RPC_TIMEOUT=15;
 static const uint32_t PBAAS_VERSION = 1;
 static const uint32_t PBAAS_VERSION_INVALID = 0;
 
@@ -264,10 +272,13 @@ public:
 
     template <typename Stream, typename Operation>
     inline void SerializationOp(Stream& s, Operation ser_action) {
-        READWRITE(type);
-        READWRITE(destination);
         if (ser_action.ForRead())
         {
+            uint8_t _transferType;
+            type = DEST_INVALID;
+            READWRITE(_transferType);
+            READWRITE(destination);
+            type = _transferType;
             switch (TypeNoFlags())
             {
                 case DEST_ETH:
@@ -293,6 +304,11 @@ public:
                     break;
                 }
             }
+        }
+        else
+        {
+            READWRITE(type);
+            READWRITE(destination);
         }
         if (type & FLAG_DEST_GATEWAY)
         {
@@ -358,7 +374,8 @@ public:
         {
             for (int i = 0; i < auxDests.size(); i++)
             {
-                if (!GetAuxDest(i).IsValid())
+                CTransferDestination oneAux = GetAuxDest(i);
+                if (!oneAux.IsValid() || ::AsVector(oneAux) != auxDests[i])
                 {
                     valid = false;
                     break;
@@ -517,7 +534,7 @@ public:
         DEFAULT_ID_REFERRAL_LEVELS = 3,
         MAX_ID_REFERRAL_LEVELS = 5,
         MAX_NAME_LEN = 64,
-        MAX_RESERVE_CURRENCIES = 10,
+        MAX_RESERVE_CURRENCIES = 20,
         MIN_RESERVE_RATIO = 5000000,
         MAX_STARTUP_NODES = 5,
         MAX_NATIVE_IDENTITY_SIZE = 512,
@@ -530,6 +547,7 @@ public:
         MAX_ETH_CURRENCY_DEFINITION_EXPORTS_PER_BLOCK = 1,
         MAX_ETH_IDENTITY_DEFINITION_EXPORTS_PER_BLOCK = 0,
         MAX_ETH_TRANSFER_EXPORTS_PER_BLOCK = 50,
+        MAX_ETH_TRANSFER_EXPORTS_PER_BLOCK_POST_BRIDGE_CLEANUP = 20,
         MAX_ETH_TRANSFER_EXPORTS_SIZE_PER_BLOCK = 50000,
         MIN_DEFAULT_TX_EXPIRY = 20,                 // minimum blocks for transaction expiry
         MAX_DEFAULT_TX_EXPIRY = 60,                 // maximum blocks for transaction expiry
@@ -582,6 +600,7 @@ public:
     enum EProofProtocol
     {
         PROOF_INVALID = 0,                  // proof protocol must have valid type
+        PROOF_FIRSTPROTOCOL = 1,
         PROOF_PBAASMMR = 1,                 // Verus MMR proof, no notaries required
         PROOF_CHAINID = 2,                  // if signed by the chain ID, that is considered proof
         PROOF_ETHNOTARIZATION = 3,          // proven by Ethereum notarization
@@ -698,6 +717,7 @@ public:
                             initialFractionalSupply(0),
                             gatewayConverterIssuance(0),
                             preLaunchDiscount(0),
+                            preLaunchCarveOut(0),
                             minNotariesConfirm(0),
                             idRegistrationFees(IDENTITY_REGISTRATION_FEE),
                             idReferralLevels(DEFAULT_ID_REFERRAL_LEVELS),
@@ -717,7 +737,12 @@ public:
 
     CCurrencyDefinition(const std::vector<unsigned char> &asVector)
     {
-        ::FromVector(asVector, *this);
+        bool success = false;
+        ::FromVector(asVector, *this, &success);
+        if (!success)
+        {
+            nVersion = PBAAS_VERSION_INVALID;
+        }
     }
 
     CCurrencyDefinition(const CScript &scriptPubKey);
@@ -981,10 +1006,7 @@ public:
         }
     }
 
-    int32_t MaxTransferExportCount() const
-    {
-        return proofProtocol == PROOF_ETHNOTARIZATION ? MAX_ETH_TRANSFER_EXPORTS_PER_BLOCK : MAX_TRANSFER_EXPORTS_PER_BLOCK;
-    }
+    int32_t MaxTransferExportCount(uint32_t chainTime) const;
 
     int32_t MaxTransferExportSize() const
     {
@@ -1022,6 +1044,15 @@ public:
             case CTransferDestination::DEST_SH:
             {
                 if (proofProtocol != CCurrencyDefinition::PROOF_PBAASMMR)
+                {
+                    return false;
+                }
+                break;
+            }
+            case CTransferDestination::DEST_NESTEDTRANSFER:
+            {
+                // an Ethereum-protocol system gives a nested transfer no destination
+                if (proofProtocol == CCurrencyDefinition::PROOF_ETHNOTARIZATION)
                 {
                     return false;
                 }
@@ -1172,17 +1203,38 @@ public:
 
     bool IsValid() const
     {
-        return (nVersion != PBAAS_VERSION_INVALID) &&
-                (!notaries.size() || minNotariesConfirm > (notaries.size() >> 1)) &&
-                !(options & ~OPTIONS_FLAG_MASK) &&
-                !(IsPBaaSChain() && (NoIDs() || IsToken() || IsFractional())) &&
-                idReferralLevels <= MAX_ID_REFERRAL_LEVELS &&
-                name.size() > 0 &&
-                name.size() <= (KOMODO_ASSETCHAIN_MAXLEN - 1) &&
-                rewards.size() == rewardsDecay.size() &&
-                rewards.size() == halving.size() &&
-                rewards.size() == eraEnd.size() &&
-                std::max({rewards.size(), rewardsDecay.size(), halving.size(), eraEnd.size()}) <= ASSETCHAINS_MAX_ERAS;
+        bool isValid = (nVersion != PBAAS_VERSION_INVALID) &&
+                        (!notaries.size() || minNotariesConfirm > (notaries.size() >> 1)) &&
+                        !(options & ~OPTIONS_FLAG_MASK) &&
+                        !(IsPBaaSChain() && (NoIDs() || IsToken() || IsFractional())) &&
+                        idReferralLevels <= MAX_ID_REFERRAL_LEVELS &&
+                        name.size() > 0 &&
+                        name.size() <= (KOMODO_ASSETCHAIN_MAXLEN - 1) &&
+                        rewards.size() == rewardsDecay.size() &&
+                        rewards.size() == halving.size() &&
+                        rewards.size() == eraEnd.size() &&
+                        std::max({rewards.size(), rewardsDecay.size(), halving.size(), eraEnd.size()}) <= ASSETCHAINS_MAX_ERAS &&
+                        GetCurrenciesMap().size() == currencies.size() &&
+                        preLaunchDiscount >= 0 &&
+                        preLaunchDiscount < SATOSHIDEN &&
+                        preLaunchCarveOut >= 0 &&
+                        preLaunchCarveOut < SATOSHIDEN &&
+                        proofProtocol >= PROOF_PBAASMMR &&
+                        proofProtocol <= PROOF_LASTPROTOCOL &&
+                        notarizationProtocol >= NOTARIZATION_AUTO &&
+                        notarizationProtocol <= NOTARIZATION_NOTARY_LAST;
+        if (isValid && notaries.size())
+        {
+            std::set<uint160> notarySet(notaries.begin(), notaries.end());
+            if (notarySet.size() != notaries.size() ||
+                minNotariesConfirm > (int32_t)notaries.size() ||
+                (notarizationProtocol == NOTARIZATION_NOTARY_CHAINID &&
+                 (notaries.size() != 1 || notaries[0] != GetID())))
+            {
+                isValid = false;
+            }
+        }
+        return isValid;
     }
 
     uint32_t ChainOptions() const
@@ -1422,9 +1474,15 @@ public:
         }
     }
 
-    CIdentitySignature(const std::vector<unsigned char> &asVector)
+    CIdentitySignature(const std::vector<unsigned char> &asVector) :
+        version(VERSION_INVALID), hashType(CCurrencyDefinition::EHashTypes::HASH_INVALID), blockHeight(0)
     {
-        ::FromVector(asVector, *this);
+        bool success = false;
+        ::FromVector(asVector, *this, &success);
+        if (!success)
+        {
+            version = VERSION_INVALID;
+        }
     }
 
     template <typename Stream, typename Operation>
@@ -1523,9 +1581,9 @@ public:
                                           const uint160 systemID,
                                           const std::string &prefixString,
                                           const uint256 &msgHash,
-                                          std::vector<std::vector<unsigned char>> *pDupSigs=nullptr) const;
+                                          std::vector<std::vector<unsigned char>> *pDupOrBadSigs=nullptr) const;
 
-    uint32_t Version()
+    uint32_t Version() const
     {
         return version;
     }
@@ -1569,13 +1627,13 @@ public:
         UniValue sigs(UniValue::VARR);
         for (auto &oneSig : signatures)
         {
-            sigs.push_back(HexBytes(&(oneSig[0]), oneSig.size()));
+            sigs.push_back(HexBytes(oneSig.data(), oneSig.size()));
         }
         retObj.push_back(Pair("signatures", sigs));
         return retObj;
     }
 
-    uint32_t IsValid()
+    uint32_t IsValid() const
     {
         return version <= VERSION_LAST && version >= VERSION_FIRST &&
             (hashType == CCurrencyDefinition::EHashTypes::HASH_BLAKE2BMMR || (version >= VERSION_ETHBRIDGE && IsValidHashType((CCurrencyDefinition::EHashTypes)hashType)));
@@ -1707,7 +1765,8 @@ public:
             }
             default:
             {
-                assert(false);
+                nativeHashType = CCurrencyDefinition::EHashTypes::HASH_INVALID;
+                state.hw_blake2b = nullptr;
             }
         }
     }
@@ -1868,8 +1927,14 @@ static const uint32_t PBAAS_BRIDGEEXPLOIT_CLEANUP_TIME_START = 1783443600; // ""
 static const uint32_t PBAAS_BRIDGEEXPLOIT_CLEANUP_TIME_END = 1783620000; // Thursday, July 9, 2026 at 6:00:00 PM UTC
 static const uint32_t PBAAS_TESTNET_IDENTITY_START_CHECKSER = 1786147200; // Saturday, August 8, 2026 at 12:00:00 AM UTC
 
+static const uint32_t PBAAS_SECONDBRIDGEEXPLOIT_CLEANUP_TIME_START = 1796410800; // Friday, December 4, 2026 at 7:00:00 PM UTC
+static const uint32_t PBAAS_SECONDBRIDGEEXPLOIT_CLEANUP_TIME_END = 1797620400; // Friday, December 18, 2026 at 7:00:00 PM UTC
+
+static const uint32_t PBAAS_VERSION9_SOLUTION_TIME_START = PBAAS_SECONDBRIDGEEXPLOIT_CLEANUP_TIME_START; // VerusHash 2.3 (solution version 9) switches with the second window
+
 extern std::map<uint160,CTransferDestination> bridgeAdjustingAddresses;
 CCurrencyValueMap &BridgeCurrencyAdjustmentMap();
+CCurrencyValueMap &SecondBridgeCurrencyAdjustmentMap();
 bool IsBridgeCleanupWindowOpen(uint32_t chainTime);
 bool IsAfterBridgeCleanupWindowStarts(uint32_t chainTime);
 bool IsAfterSecondBridgeCleanupWindowStarts(uint32_t chainTime);

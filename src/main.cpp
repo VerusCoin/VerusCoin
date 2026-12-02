@@ -260,6 +260,14 @@ namespace {
     /** Dirty block index entries. */
     set<CBlockIndex*> setDirtyBlockIndex;
 
+    /** data-less PoS-format headers charged as extras (a second one under a parent, or one under a parent far behind the
+     *  best header), by header hash: the peer charged. Released when the body arrives or the peer disconnects. */
+    std::map<uint256, NodeId> mapDatalessPosExtras;
+    static const int MAX_DATALESS_POS_EXTRAS_PER_PEER = 16;
+    static const int MAX_DATALESS_POS_HISTORICAL_EXTRAS = 4096;
+    static const int DATALESS_POS_FRONTIER_DEPTH = BLOCK_DOWNLOAD_WINDOW;
+    int nDatalessPosHistoricalExtras = 0;
+
     /** Dirty block file entries. */
     set<int> setDirtyFileInfo;
 } // anon namespace
@@ -311,6 +319,8 @@ namespace {
         int nBlocksInFlightValidHeaders;
         //! Whether we consider this a preferred download peer.
         bool fPreferredDownload;
+        //! data-less PoS-format headers from this peer charged as extras and still without a body
+        int nDatalessPosExtras;
 
         CNodeState() {
             fCurrentlyConnected = false;
@@ -324,6 +334,7 @@ namespace {
             nBlocksInFlight = 0;
             nBlocksInFlightValidHeaders = 0;
             fPreferredDownload = false;
+            nDatalessPosExtras = 0;
         }
     };
 
@@ -382,6 +393,21 @@ namespace {
         mapBlocksInFlight.erase(entry.hash);
         EraseOrphansFor(nodeid);
         nPreferredDownload -= state->fPreferredDownload;
+
+        for (auto it = mapDatalessPosExtras.begin(); it != mapDatalessPosExtras.end(); it++)
+        {
+            if (it->second == nodeid)
+            {
+                auto idxIt = mapBlockIndex.find(it->first);
+                bool historical = idxIt != mapBlockIndex.end() && idxIt->second && idxIt->second->pprev && pindexBestHeader &&
+                                  idxIt->second->pprev->GetHeight() + DATALESS_POS_FRONTIER_DEPTH < pindexBestHeader->GetHeight();
+                if (historical)
+                {
+                    nDatalessPosHistoricalExtras++;
+                }
+                it->second = historical ? -1 : -2;
+            }
+        }
 
         mapNodeState.erase(nodeid);
     }
@@ -558,6 +584,11 @@ namespace {
                             // We aren't able to fetch anything, but we would be if the download window was one larger.
                             nodeStaller = waitingfor;
                         }
+                        return;
+                    }
+                    if (pindex->GetBlockTime() > GetTime() + 60) {
+                        // AcceptBlock defers a body this far ahead of our clock; do not request it, or anything
+                        // past it on this peer's chain, until it is due
                         return;
                     }
                     vBlocks.push_back(pindex);
@@ -785,7 +816,7 @@ void InitializePremineSupply()
     }
 }
 
-bool IsStandardTx(const CTransaction& tx, string& reason, bool fLimitDust, const CChainParams& chainparams, const int nHeight)
+bool IsStandardTx(const CTransaction& tx, string& reason, bool fLimitDust, const CChainParams& chainparams, const int nHeight, bool fMempoolPolicy)
 {
     bool overwinterActive = chainparams.GetConsensus().NetworkUpgradeActive(nHeight,  Consensus::UPGRADE_OVERWINTER);
     bool saplingActive = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_SAPLING);
@@ -874,10 +905,11 @@ bool IsStandardTx(const CTransaction& tx, string& reason, bool fLimitDust, const
             nDataOut++;
             //fprintf(stderr,"is OP_RETURN\n");
         }
-        else if ((whichType == TX_MULTISIG) && (!fIsBareMultisigStd)) {
+        else if ((whichType == TX_MULTISIG) && fMempoolPolicy && (!fIsBareMultisigStd)) {
             reason = "bare-multisig";
             return false;
-        } else if (fLimitDust && !txout.scriptPubKey.IsPayToCryptoCondition() && !tx.vout.back().scriptPubKey.IsOpReturn() && !isCoinbase && txout.IsDust(::minRelayTxFee)) {
+        } else if (fLimitDust && !txout.scriptPubKey.IsPayToCryptoCondition() && !tx.vout.back().scriptPubKey.IsOpReturn() && !isCoinbase &&
+                    txout.IsDust(fMempoolPolicy ? ::minRelayTxFee : CFeeRate(DEFAULT_MIN_RELAY_TX_FEE))) {
             reason = "dust";
             return false;
         }
@@ -1102,7 +1134,7 @@ bool IsCoinbaseTimeLocked(const CTransaction &tx, uint32_t &outUnlockHeight)
  * Ensure that a coinbase transaction is structured according to the consensus rules of the
  * chain
  */
-bool ContextualCheckCoinbaseTransaction(const CTransaction &tx, uint32_t nHeight)
+bool ContextualCheckCoinbaseTransaction(const CTransaction &tx, uint32_t nHeight, CValidationState &state)
 {
     bool valid = true, timelocked = false;
     CTxDestination firstDest;
@@ -1150,69 +1182,13 @@ bool ContextualCheckCoinbaseTransaction(const CTransaction &tx, uint32_t nHeight
     // if there is a new, block one launch, make sure it is the right amount and goes to the correct recipients
     if (!IsVerusActive() && valid && nHeight == 1)
     {
-        // get all currency state information and confirm that all necessary pre-allocations, currencies,
-        // identity and imports are as they should be, given the starting state represented.
-
-        if (ConnectedChains.ThisChain().preAllocation.size())
-        {
-            std::multimap<uint160, std::pair<int, CAmount>> preAllocations;
-            int counter = 0;
-            std::set<int> counted;
-            CAmount totalPreAlloc = 0;
-            for (auto &preAlloc : ConnectedChains.ThisChain().preAllocation)
-            {
-                preAllocations.insert(make_pair(preAlloc.first, make_pair(counter++, preAlloc.second)));
-            }
-
-            // all pre-allocations are done with smart transactions
-            for (int i = 0; i < tx.vout.size(); i++)
-            {
-                auto &output = tx.vout[i];
-                COptCCParams p;
-                std::pair<std::multimap<uint160, std::pair<int, CAmount>>::const_iterator,std::multimap<uint160, std::pair<int, CAmount>>::const_iterator> iterators;
-                if (output.scriptPubKey.IsPayToCryptoCondition(p) &&
-                    p.IsValid() &&
-                    p.version >= p.VERSION_V3 &&
-                    p.m == 1 && p.n == 1 &&
-                    p.evalCode == EVAL_NONE &&
-                    p.vKeys.size() == 1 &&
-                    !p.vData.size() &&
-                    (iterators = preAllocations.equal_range(GetDestinationID(p.vKeys[0]))).first != preAllocations.end())
-                {
-                    for (; iterators.first != iterators.second; iterators.first++)
-                    {
-                        if (!counted.count(iterators.first->second.first) && iterators.first->second.second == output.nValue)
-                        {
-                            counted.insert(iterators.first->second.first);
-                            totalPreAlloc += iterators.first->second.second;
-                        }
-                    }
-                }
-            }
-
-            if (counted.size() != preAllocations.size() ||
-                totalPreAlloc != ConnectedChains.ThisChain().GetTotalPreallocation())
-            {
-                valid = false;
-            }
-        }
-
-        // ensure that if this is a PBaaS chain, block 1 includes notarization appropriately derived from the chain definition
-        // transaction. the coinbase must contain a matching notarization out, and the notarization must agree with our start height
-        CPBaaSNotarization pbn(tx);
-
-        if (!pbn.IsValid() || pbn.notarizationHeight < ConnectedChains.ThisChain().startBlock)
+        bool knownCapped = false;
+        const CRPCChainData notaryChain = ConnectedChains.FirstNotaryChain();
+        if (!notaryChain.IsValid() ||
+            !IsValidBlockOneCoinbase(tx.vout, notaryChain, ConnectedChains.ThisChain(), state, knownCapped, chainActive.ChainTimeAtOrBefore(nHeight)))
         {
             valid = false;
         }
-        //if (!valid)
-        //{
-            //UniValue debugUniTx(UniValue::VOBJ);
-            //uint256 blkHash;
-            //TxToUniv(tx, blkHash, debugUniTx);
-            //printf("%s: %s\n", __func__, debugUniTx.write(1,2).c_str());
-        //}
-        valid = true;
     }
 
     return valid;
@@ -1233,7 +1209,8 @@ bool ContextualCheckTransaction(
         const CChainParams& chainparams,
         const int nHeight,
         int dosLevel,
-        bool (*isInitBlockDownload)(const CChainParams&))
+        bool (*isInitBlockDownload)(const CChainParams&),
+        bool fSkipShieldedProofs)
 {
     bool overwinterActive = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_OVERWINTER);
     bool saplingActive = chainparams.GetConsensus().NetworkUpgradeActive(nHeight, Consensus::UPGRADE_SAPLING);
@@ -1399,13 +1376,23 @@ bool ContextualCheckTransaction(
                                     REJECT_INVALID, "bad-txns-invalid-instantspend-for-coinbase");
             }
         }
-        if (!ContextualCheckCoinbaseTransaction(tx, nHeight))
-            return state.DoS(100, error("CheckTransaction(): invalid script data for coinbase"),
-                                REJECT_INVALID, "bad-txns-invalid-script-data-for-coinbase");
+        if (!ContextualCheckCoinbaseTransaction(tx, nHeight, state))
+        {
+            if (state.GetRejectCode() == REJECT_TRANSIENT)
+            {
+                return state.Error(state.GetRejectReason());
+            }
+            if (!state.IsInvalid())
+            {
+                state = CValidationState();
+            }
+            return state.DoS(100, error("CheckTransaction(): invalid script data for coinbase"), REJECT_INVALID, "bad-txns-invalid-script-data-for-coinbase");
+        }
     }
 
-    if (!tx.vShieldedSpend.empty() ||
-        !tx.vShieldedOutput.empty())
+    if (!fSkipShieldedProofs &&
+        (!tx.vShieldedSpend.empty() ||
+         !tx.vShieldedOutput.empty()))
     {
         auto ctx = librustzcash_sapling_verification_ctx_init();
 
@@ -1458,6 +1445,8 @@ bool ContextualCheckTransaction(
     }
 
     // precheck all crypto conditions
+    PrecheckTxContext().Reset();    // one budget and one per-pass memo per transaction across all of its prechecks
+
     for (int i = 0; i < tx.vout.size(); i++)
     {
         COptCCParams p;
@@ -1513,12 +1502,12 @@ bool ContextualCheckTransaction(
                         LogPrintf("\n");
                     }
                     std::string rejectReason = state.GetRejectReason().empty() ? "failed-precheck" : state.GetRejectReason();
-                    if (nHeight <= (chainActive.Height() + 1) && !state.IsInvalid())
+                    if (state.GetRejectCode() == REJECT_TRANSIENT)
                     {
-                        // unclassified failure: deterministic rejection of the tx/block, but no ban score.
-                        // do NOT leave this as MODE_ERROR - a block containing it would stall activation
-                        // as a phantom system error instead of being marked invalid (audit round 6)
-                        dosLevel = 0;
+                        return state.Error(rejectReason);
+                    }
+                    if (!state.IsInvalid())
+                    {
                         state = CValidationState();
                     }
                     return state.DoS(dosLevel, error("%s", rejectReason.c_str()), REJECT_INVALID, "bad-txns-failed-precheck");
@@ -1562,7 +1551,9 @@ uint64_t ReadCompactSizeNoThrow(const unsigned char *pData, uint32_t &offset)
     }
     else if (chSize == 253)
     {
-        nSizeRet = *(uint16_t *)pData;
+        uint16_t le16;
+        memcpy(&le16, pData + offset, sizeof(le16));
+        nSizeRet = le16;
         offset += 2;
     }
     if (nSizeRet > (uint64_t)MAX_SIZE)
@@ -1930,7 +1921,7 @@ bool AcceptToMemoryPool(CTxMemPool& pool, CValidationState &state, const CTransa
     return AcceptToMemoryPoolInt(pool, state, tx, fLimitFree, fLimitDust, pfMissingInputs, fRejectAbsurdFee, dosLevel);
 }
 
-bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree, bool fLimitDust, bool* pfMissingInputs, bool fRejectAbsurdFee, int dosLevel, int32_t simHeight, int expireThreshold)
+bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTransaction &tx, bool fLimitFree, bool fLimitDust, bool* pfMissingInputs, bool fRejectAbsurdFee, int dosLevel, int32_t simHeight, int expireThreshold, bool fEnforceMempoolLimit)
 {
     AssertLockHeld(cs_main);
     if (pfMissingInputs)
@@ -1962,11 +1953,7 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
     }
 
     auto verifier = libzcash::ProofVerifier::Strict();
-    if ( komodo_validate_interest(tx,chainActive.LastTip()->GetHeight()+1,chainActive.LastTip()->GetMedianTimePast() + 777,0) < 0 )
-    {
-        //fprintf(stderr,"AcceptToMemoryPool komodo_validate_interest failure\n");
-        return error("AcceptToMemoryPool: komodo_validate_interest failed");
-    }
+
     if (!CheckTransaction(tx, state, verifier))
     {
         return error("AcceptToMemoryPool: CheckTransaction failed");
@@ -1974,9 +1961,23 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
 
     LOCK2(smartTransactionCS, pool.cs);
 
+    // a transaction already in the pool had its Sapling proofs and signatures verified at acceptance; when the branch
+    // it was validated under is the one in force, that work is not repeated here (ConnectBlock re-runs this on pool entries)
+    bool fSkipShieldedProofs = false;
+    {
+        auto poolIt = pool.mapTx.find(tx.GetHash());
+        fSkipShieldedProofs = poolIt != pool.mapTx.end() && poolIt->GetValidatedBranchId() == consensusBranchId;
+    }
+
     // DoS level set to 1 to be more forgiving.
     // Check transaction contextually against the set of consensus rules which apply in the next block to be mined.
-    if (!ContextualCheckTransaction(tx, state, chainParams, nextBlockHeight, (dosLevel == -1) ? 1 : dosLevel))
+    if (!ContextualCheckTransaction(tx,
+                                    state,
+                                    chainParams,
+                                    nextBlockHeight,
+                                    (dosLevel == -1) ? 1 : dosLevel,
+                                    IsInitialBlockDownload,
+                                    fSkipShieldedProofs))
     {
         return error("AcceptToMemoryPool: ContextualCheckTransaction failed");
     }
@@ -1985,7 +1986,7 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
     std::list<CTransaction> conflicts;
     if (pool.checkNameConflicts(tx, conflicts, nextBlockHeight))
     {
-        return error("AcceptToMemoryPool: Invalid identity redefinition");
+        return state.DoS(0, error("AcceptToMemoryPool: Invalid identity redefinition"), REJECT_DUPLICATE, "bad-txns-identity-redefinition");
     }
 
     // DoS mitigation: reject transactions expiring soon
@@ -1997,7 +1998,7 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     string reason;
-    if (Params().RequireStandard() && !IsStandardTx(tx, reason, fLimitDust, chainParams, nextBlockHeight))
+    if (Params().RequireStandard() && !IsStandardTx(tx, reason, fLimitDust, chainParams, nextBlockHeight, fLimitFree))
     {
         //
         //fprintf(stderr,"AcceptToMemoryPool reject nonstandard transaction: %s\nscriptPubKey: %s\n",reason.c_str(),tx.vout[0].scriptPubKey.ToString().c_str());
@@ -2109,7 +2110,10 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
 
         // Check for non-standard pay-to-script-hash in inputs
         if (Params().RequireStandard() && !AreInputsStandard(tx, view, consensusBranchId))
-            return error("AcceptToMemoryPool: reject nonstandard transaction input");
+        {
+            return state.DoS(0, error("AcceptToMemoryPool: reject nonstandard transaction input"),
+                             REJECT_NONSTANDARD, "bad-txns-nonstandard-inputs");
+        }
 
         // Check that the transaction doesn't have an excessive number of
         // sigops, making it impossible to mine. Since the coinbase transaction
@@ -2150,8 +2154,49 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
 
         // if this is an identity, determine the identityFeeFactor
         CAmount identityFeeFactor = 0;
-        if (fLimitFree && txDesc.IsValid())
+
+        if (txDesc.IsValid() && fLimitFree)
         {
+            if (txDesc.IsReserveTransfer())
+            {
+                uint32_t tipTime = chainActive.LastTip() ? chainActive.LastTip()->nTime : 0;
+                std::map<uint160, std::pair<int32_t, int32_t>> perDestCount;
+                for (int j = 0; j < tx.vout.size(); j++)
+                {
+                    COptCCParams rtP;
+                    CReserveTransfer rt;
+                    if (tx.vout[j].scriptPubKey.IsPayToCryptoCondition(rtP) && rtP.IsValid() &&
+                        rtP.evalCode == EVAL_RESERVE_TRANSFER && rtP.vData.size() &&
+                        (rt = CReserveTransfer(rtP.vData[0])).IsValid())
+                    {
+                        CCurrencyDefinition destCur = ConnectedChains.GetCachedCurrency(rt.GetImportCurrency());
+                        CCurrencyDefinition destSys = destCur.IsValid() ? ConnectedChains.GetCachedCurrency(destCur.SystemOrGatewayID()) : CCurrencyDefinition();
+                        if (destSys.IsValid())
+                        {
+                            if (++perDestCount[destSys.GetID()].first > destSys.MaxTransferExportCount(tipTime) ||
+                                (perDestCount[destSys.GetID()].second += tx.vout[j].scriptPubKey.size()) > destSys.MaxTransferExportSize())
+                            {
+                                return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-too-many-transfers");
+                            }
+                            if (rt.destination.HasGatewayLeg() && rt.destination.gatewayID != destSys.GetID())
+                            {
+                                CCurrencyDefinition secondLegSys = ConnectedChains.GetCachedCurrency(rt.destination.gatewayID);
+                                uint160 secondLegID = secondLegSys.SystemOrGatewayID();
+                                int32_t exportShiftCount = IsAfterBridgeCleanupWindowStarts(tipTime) ? 1 : 0;
+                                if (secondLegSys.IsValid() &&
+                                    secondLegID != ASSETCHAINS_CHAINID &&
+                                    secondLegID != destSys.GetID() &&
+                                    (++perDestCount[secondLegID].first > (secondLegSys.MaxTransferExportCount(tipTime) >> exportShiftCount) ||
+                                    (perDestCount[secondLegID].second += rt.NextLegSizeAttribution(tx.vout[j].scriptPubKey.size())) > (secondLegSys.MaxTransferExportSize() >> exportShiftCount)))
+                                {
+                                    return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-too-many-transfers");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if (txDesc.IsImport())
             {
                 // find the first import and check for adequate fees
@@ -2172,8 +2217,8 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
                         p.IsEvalPKOut() &&
                         (cci = CCrossChainImport(p.vData[0])).IsValid() &&
                         ((cci.IsDefinitionImport() || cci.IsInitialLaunchImport()) || cci.IsSourceSystemImport() ||
-                         ((importCurDef = ConnectedChains.GetCachedCurrency(cci.importCurrencyID)).IsValid() &&
-                          cci.GetImportInfo(tx,
+                        ((importCurDef = ConnectedChains.GetCachedCurrency(cci.importCurrencyID)).IsValid() &&
+                        cci.GetImportInfo(tx,
                                             nextBlockHeight,
                                             outNum,
                                             ccx,
@@ -2187,11 +2232,11 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
                                             state))))
                     {
                         if (!(cci.sourceSystemID == ASSETCHAINS_CHAINID ||
-                              cci.IsDefinitionImport() ||
-                              cci.IsInitialLaunchImport() ||
-                              cci.IsSourceSystemImport() ||
-                              (notarization.IsValid() && notarization.IsRefunding())) &&
-                              reserveTransfers.size())
+                            cci.IsDefinitionImport() ||
+                            cci.IsInitialLaunchImport() ||
+                            cci.IsSourceSystemImport() ||
+                            (notarization.IsValid() && notarization.IsRefunding())) &&
+                            reserveTransfers.size())
                         {
                             if (cci.sourceSystemID != ASSETCHAINS_CHAINID &&
                                 !ConnectedChains.NotarySystems().count(cci.sourceSystemID) &&
@@ -2272,41 +2317,58 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
         // it has passed ContextualCheckInputs and therefore this is correct.
         auto consensusBranchId = CurrentEpochBranchId(chainActive.Height() + 1, Params().GetConsensus());
 
-        CTxMemPoolEntry entry(tx, nFees, GetTime(), dPriority, chainActive.Height(), mempool.HasNoInputsOf(tx), fSpendsCoinbase, consensusBranchId);
+        CAmount dummyTotal = 0;
+        CCurrencyValueMap dummyReserveTotal;
+        CTxMemPoolEntry entry(tx, nFees, GetTime(), dPriority, chainActive.Height(), mempool.HasNoInputsOf(tx), fSpendsCoinbase, consensusBranchId, 0, txDesc.CalculateDelayedFees(dummyTotal, dummyReserveTotal, nextBlockHeight));
 
         unsigned int nSize = entry.GetTxSize();
 
-        int64_t maxFreeSizeLimit = GetArg("-limitfreerelay", 15)*1000;
+        int64_t maxFreeSizeLimit = GetArg("-limitfreerelay", 0)*1000;
         int64_t defaultLimitRate = maxFreeSizeLimit * 10;
         CAmount minFee = GetMinRelayFeeByOutputs(txDesc, tx, state, identityFeeFactor);
 
-        if (fLimitFree)
+        if (!state.IsValid())
         {
-            if (state.IsError())
-            {
-                return false;
-            }
+            return false;
+        }
 
-            if (GetBoolArg("-relaypriority", false) &&
-                nFees < minFee &&
-                !AllowFree(view.GetPriority(tx, chainActive.Height() + 1)))
+        // Continuously rate-limit free or very-low-fee transactions
+        // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
+        // be annoying or make others' transactions take longer to confirm.
+        //
+        // protect against low fee spam via imports
+        // or notarizations before mainnet, use priority, flags, or ensure that there is always
+        // sufficient fee on txes that don't have it and remove these exemptions. right now,
+        // there are some beginning and end imports that don't have fees on a launch. We can
+        // recognize those imports, exempt block 1, or consider using fees from the initial
+        // currency definition. Exports pay delayed fees back, imports allow fees to keep flowing.
+        bool feeExempt = txDesc.IsProtocolTransaction();
+        if (!feeExempt && nFees < minFee)
+        {
+            if (fLimitFree)
             {
-                fprintf(stderr,"accept failure.6\n");
-                return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "insufficient priority for fee");
-            }
+                if (maxFreeSizeLimit == 0)
+                {
+                    if (LogAcceptCategory("feechecks"))
+                    {
+                        UniValue txJSON(UniValue::VOBJ);
+                        uint256 blkHash;
+                        TxToUniv(tx, blkHash, txJSON);
+                        LogPrintf("%s: transaction with insufficient fee: %s\n", __func__, txJSON.write(1,2).c_str());
+                    }
+                    // no free lane: the fee model's floor applies on every entry path, RPC included, except block validation,
+                    // which calls with fLimitFree set to false
+                    return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "insufficient fee");
+                }
 
-            // Continuously rate-limit free or very-low-fee transactions
-            // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
-            // be annoying or make others' transactions take longer to confirm.
-            //
-            // protect against low fee spam via imports
-            // or notarizations before mainnet, use priority, flags, or ensure that there is always
-            // sufficient fee on txes that don't have it and remove these exemptions. right now,
-            // there are some beginning and end imports that don't have fees on a launch. We can
-            // recognize those imports, exempt block 1, or consider using fees from the initial
-            // currency definition. Exports pay delayed fees back, imports allow fees to keep flowing.
-            if (!(txDesc.IsValid() && (txDesc.IsImport() || txDesc.IsExport() || txDesc.IsNotaryPrioritized())) && nFees < minFee)
-            {
+                if (GetBoolArg("-relaypriority", false) &&
+                    nFees < minFee &&
+                    !AllowFree(view.GetPriority(tx, chainActive.Height() + 1)))
+                {
+                    fprintf(stderr,"accept failure.6\n");
+                    return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "insufficient priority for fee");
+                }
+
                 static CCriticalSection csFreeLimiter;
                 static double dFreeCount;
                 static int64_t nLastTime;
@@ -2342,6 +2404,35 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
                                     nFees, ::minRelayTxFee.GetFee(nSize) * 10000);
             LogPrint("mempool", errmsg.c_str());
             return state.Error("AcceptToMemoryPool: " + errmsg);
+        }
+
+        if (fEnforceMempoolLimit)
+        {
+            size_t maxMempoolSize = GetArg("-maxmempool", (mempool.DEFAULT_MAX_MEMPOOL_SIZE)) * (1024 * 1024);
+            if (!feeExempt && maxMempoolSize != 0 && (mempool.DynamicMemoryUsage() + entry.DynamicMemoryUsage()) > maxMempoolSize)
+            {
+                const auto &feeIndex = pool.mapTx.get<2>();
+                if (!feeIndex.empty())
+                {
+                    auto lowFeeIt = feeIndex.rbegin();
+                    for (; lowFeeIt != feeIndex.rend(); lowFeeIt++)
+                    {
+                        const CTransaction &rTx = lowFeeIt->GetTx();
+                        CReserveTransactionDescriptor rtxd;
+
+                        // skip protocol transactions
+                        if (!(pool.IsKnownReserveTransaction(rTx.GetHash(), rtxd) && rtxd.IsProtocolTransaction()))
+                        {
+                            break;
+                        }
+                    }
+                    if (lowFeeIt != feeIndex.rend() &&
+                        entry.GetEffectiveFeeRate() <= lowFeeIt->GetEffectiveFeeRate())
+                    {
+                        return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "insufficient fee to enter mempool");
+                    }
+                }
+            }
         }
 
         // Check against previous transactions
@@ -2407,7 +2498,22 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
             pool.addSpentIndex(entry, view);
         }
     }
-
+    // hold the cap at admission, not only at the next block: trim from the lowest effective
+    // fee rate (protocol transactions exempt) and refuse this transaction if it did not survive
+    if (fEnforceMempoolLimit)
+    {
+        size_t maxMempoolSize = GetArg("-maxmempool", (mempool.DEFAULT_MAX_MEMPOOL_SIZE)) * (1024 * 1024);
+        if (maxMempoolSize != 0)
+        {
+            std::list<CTransaction> evicted;
+            pool.LimitSize(maxMempoolSize, 0, evicted);
+            if (!pool.exists(hash))
+            {
+                return state.DoS(0, false, REJECT_INSUFFICIENTFEE, "mempool full");
+            }
+            pool.NotifyRemoved(evicted);
+        }
+    }
     return true;
 }
 
@@ -2528,6 +2634,48 @@ bool myGetTransaction(const uint256 &hash, CTransaction &txOut, uint256 &hashBlo
         }
     }
     //fprintf(stderr,"not found\n");
+    return false;
+}
+
+static CPrecheckTxContext precheckTxContext;
+CPrecheckTxContext &PrecheckTxContext()
+{
+    AssertLockHeld(cs_main);
+    return precheckTxContext;
+}
+
+// Resolves the output an input spends from the mempool or the UTXO set without loading the parent;
+// otherwise loads the parent from the block store, counting every attempt against the caller's budget.
+bool GetSpentOutput(const COutPoint &prevout, CTxOut &txOut, int &parentLoads, int maxParentLoads)
+{
+    AssertLockHeld(cs_main);
+    CTransaction memTx;
+    if (mempool.lookup(prevout.hash, memTx))
+    {
+        if (prevout.n >= memTx.vout.size())
+        {
+            return false;
+        }
+        txOut = memTx.vout[prevout.n];
+        return true;
+    }
+    const CCoins *coins = pcoinsTip->AccessCoins(prevout.hash);
+    if (coins && coins->IsAvailable(prevout.n))
+    {
+        txOut = coins->vout[prevout.n];
+        return true;
+    }
+    if (parentLoads++ >= maxParentLoads)
+    {
+        return false;
+    }
+    CTransaction parent;
+    uint256 blockHash;
+    if (myGetTransaction(prevout.hash, parent, blockHash, false) && prevout.n < parent.vout.size())
+    {
+        txOut = parent.vout[prevout.n];
+        return true;
+    }
     return false;
 }
 
@@ -2738,13 +2886,12 @@ bool IsInitialBlockDownload(const CChainParams& chainParams)
     }
 
     bool state;
-    arith_uint256 bigZero = arith_uint256();
     arith_uint256 minWork = UintToArith256(chainParams.GetConsensus().nMinimumChainWork);
     CBlockIndex *ptr = chainActive.LastTip();
 
     if (ptr == NULL)
         return true;
-    if (ptr->chainPower < CChainPower(ptr, bigZero, minWork))
+    if (ptr->chainPower.chainWork < minWork)
         return true;
 
     state = ptr->GetBlockTime() < (GetTime() - nMaxTipAge);
@@ -2768,6 +2915,7 @@ int IsNotInSync()
         //fprintf(stderr,"IsNotInSync: fImporting %d || %d fReindex\n",(int32_t)fImporting,(int32_t)fReindex);
         return true;
     }
+
     //if (fCheckpointsEnabled)
     //{
     //    if (fCheckpointsEnabled && chainActive.Height() < Checkpoints::GetTotalBlocksEstimate(chainParams.Checkpoints()))
@@ -2777,14 +2925,59 @@ int IsNotInSync()
     //    }
     //}
 
+    LOCK(cs_main);
+
     CBlockIndex *pbi = chainActive.LastTip();
-    if ( !pbi ||
-         (pindexBestHeader == 0) ||
-         ((pindexBestHeader->GetHeight() - 1) > pbi->GetHeight()))
+    if (!pbi || !pindexBestHeader)
     {
-        return (pbi && pindexBestHeader) ? pindexBestHeader->GetHeight() - pbi->GetHeight() : true;
+        return true;
     }
-    return false;
+
+    int heightDiff = pindexBestHeader->GetHeight() - pbi->GetHeight();
+    if (heightDiff <= 1)
+    {
+        return false;
+    }
+
+    bool countInFlight = pbi->GetBlockTime() < GetTime() - (int64_t)ConnectedChains.ThisChain().blockTime * 10;
+
+    // a PoS header is free to forge until its body connects: count the lead only through blocks we have,
+    // blocks that cost work, or blocks a peer is delivering
+    std::vector<CBlockIndex *> path(heightDiff, nullptr);
+    auto pathIt = path.rbegin();
+    for (CBlockIndex *p = pindexBestHeader; p && pathIt != path.rend(); p = p->pprev, pathIt++)
+    {
+        *pathIt = p;
+    }
+
+    // if the best header chain forks below the tip, every block from the fork to the tip's height must be trusted as well
+    for (CBlockIndex *p = path[0] ? path[0]->pprev : nullptr; p && !chainActive.Contains(p); p = p->pprev)
+    {
+        if ((p->nStatus & BLOCK_FAILED_MASK) ||
+            (!(p->nStatus & BLOCK_HAVE_DATA) &&
+               p->IsVerusPOSBlock() &&
+               !(countInFlight && mapBlocksInFlight.count(p->GetBlockHash()))))
+        {
+            return 0;
+        }
+    }
+
+    CBlockIndex *lastTrusted = nullptr;
+    for (auto it = path.begin(); it != path.end(); it++)
+    {
+        CBlockIndex *p = *it;
+        if (!p ||
+            (p->nStatus & BLOCK_FAILED_MASK) ||
+            (!(p->nStatus & BLOCK_HAVE_DATA) &&
+               p->IsVerusPOSBlock() &&
+               !(countInFlight && mapBlocksInFlight.count(p->GetBlockHash()))))
+        {
+            break;
+        }
+        lastTrusted = p;
+    }
+    int trustedLead = lastTrusted ? lastTrusted->GetHeight() - pbi->GetHeight() : 0;
+    return trustedLead > 1 ? trustedLead : 0;
 }
 
 static bool fLargeWorkForkFound = false;
@@ -2857,8 +3050,10 @@ void CheckForkWarningConditionsOnNewFork(CBlockIndex* pindexNewForkTip, const CC
     // or a chain that is entirely longer than ours and invalid (note that this should be detected by both)
     // We define it this way because it allows us to only store the highest fork tip (+ base) which meets
     // the 7-block condition and from this always have the most-likely-to-cause-warning fork
+    CChainPower sevenBlocks = pfork ? GetBlockProof(*pfork) * 7 : CChainPower();
     if (pfork && (!pindexBestForkTip || (pindexBestForkTip && pindexNewForkTip->GetHeight() > pindexBestForkTip->GetHeight())) &&
-        pindexNewForkTip->chainPower - pfork->chainPower > (GetBlockProof(*pfork) * 7) &&
+        pindexNewForkTip->IsStakeWeightedPower() == pfork->IsStakeWeightedPower() &&
+        pindexNewForkTip->chainPower - pfork->chainPower > CChainPower(pfork, sevenBlocks.chainStake, sevenBlocks.chainWork) &&
         chainActive.Height() - pindexNewForkTip->GetHeight() < 72)
     {
         pindexBestForkTip = pindexNewForkTip;
@@ -2974,6 +3169,7 @@ bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
     ServerTransactionSignatureChecker checker(ptxTo, nIn, amount, cacheStore, *txdata);
     checker.SetIDMap(idMap);
+    checker.SetExcludePublishedSigners(excludePublishedSigners);
     if (!VerifyScript(scriptSig, scriptPubKey, nFlags, checker, consensusBranchId, &error)) {
         return ::error("CScriptCheck(): %s:%u VerifySignature failed: %s", ptxTo->vin[nIn].prevout.hash.GetHex(), ptxTo->vin[nIn].prevout.n, ScriptErrorString(error));
     }
@@ -3134,9 +3330,6 @@ namespace Consensus {
         {
             fprintf(stderr,"overflow or spentheight.%d reservevaluein: %s\nis less than out: %s\n", nSpendHeight,
                     ReserveValueIn.ToUniValue().write(1, 2).c_str(), reserveValueOut.ToUniValue().write(1, 2).c_str());
-            UniValue jsonTx(UniValue::VOBJ);
-            TxToUniv(tx, uint256(), jsonTx);
-            fprintf(stderr,"%s\n", jsonTx.write(1,2).c_str());
             return state.DoS(100, error("CheckInputs(): reserve value in < reserve value out"), REJECT_INVALID, "bad-txns-reservein-belowout");
         }
 
@@ -3173,7 +3366,7 @@ bool ContextualCheckInputs(const CTransaction& tx,
             return false;
         }
 
-        uint32_t spendTime = (chainActive.Height() < spendHeight) ? chainActive.LastTip()->nTime : chainActive[spendHeight]->nTime;
+        uint32_t spendTime = (chainActive.Height() < spendHeight) ? chainActive.LastTip()->nTime : chainActive.ChainTimeAtOrBefore(spendHeight - 1);
 
         if (pvChecks)
             pvChecks->reserve(tx.vin.size());
@@ -3198,6 +3391,7 @@ bool ContextualCheckInputs(const CTransaction& tx,
                 // Verify signature
                 CScriptCheck check(*coins, tx, i, flags, cacheStore, consensusBranchId, &txdata, spendTime);
                 check.SetIDMap(idAddresses);
+                check.SetExcludePublishedSigners(IsAfterSecondBridgeCleanupWindowStarts(spendTime));
                 if (pvChecks) {
                     pvChecks->push_back(CScriptCheck());
                     check.swap(pvChecks->back());
@@ -3212,6 +3406,7 @@ bool ContextualCheckInputs(const CTransaction& tx,
                         CScriptCheck check2(*coins, tx, i,
                                             flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS, cacheStore, consensusBranchId, &txdata, spendTime);
                         check2.SetIDMap(idAddresses);
+                        check2.SetExcludePublishedSigners(IsAfterSecondBridgeCleanupWindowStarts(spendTime));
                         if (check2())
                             return state.Invalid(false, REJECT_NONSTANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
                     }
@@ -3427,17 +3622,23 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
     uint32_t nHeight = pindex->GetHeight();
     bool isPBaaS = CConstVerusSolutionVector::GetVersionByHeight(nHeight) >= CActivationHeight::ACTIVATE_PBAAS;
 
-    // if the block being removed triggered the next solution version, undo it
-    bool isExplicitHeight = false;
-    if (updateIndices && nHeight == CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(CActivationHeight::SOLUTION_VERUSV8, &isExplicitHeight) &&
-        !isExplicitHeight &&
-        pindex->nTime >= PBAAS_VERSION8_SOLUTION_TIME_START &&
-        (pindex->pprev->nTime < PBAAS_VERSION8_SOLUTION_TIME_START ||
-         CConstVerusSolutionVector::Version(pindex->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7))
+    // if the block being removed switched on a time-activated solution version, undo it
+    if (updateIndices)
     {
-        printf("%s: Reverting activation height for version 8 solution back to block height %u\n", __func__, CActivationHeight::DEFAULT_UPGRADE_HEIGHT);
-        LogPrintf("%s: Reverting activation height for version 8 solution back to block height %u\n", __func__, CActivationHeight::DEFAULT_UPGRADE_HEIGHT);
-        CConstVerusSolutionVector::activationHeight.SetActivationHeight(CActivationHeight::SOLUTION_VERUSV8, CActivationHeight::DEFAULT_UPGRADE_HEIGHT, false);
+        for (auto &oneStart : CConstVerusSolutionVector::activationHeight.timeStarts)
+        {
+            const int32_t v = oneStart.first;
+            const uint32_t timeStart = oneStart.second;
+            if (CConstVerusSolutionVector::activationHeight.IsTimeActivated(v) &&
+                nHeight == CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(v) &&
+                pindex->nTime >= timeStart &&
+                (pindex->pprev->nTime < timeStart ||
+                 CConstVerusSolutionVector::Version(pindex->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7))
+            {
+                LogPrintf("%s: Reverting activation height for version %d solution back to default (pending time activation)\n", __func__, v);
+                CConstVerusSolutionVector::activationHeight.SetActivationHeight(v, CActivationHeight::DEFAULT_UPGRADE_HEIGHT, false);
+            }
+        }
     }
 
     // undo transactions in reverse order
@@ -3614,9 +3815,11 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                                 }
 
                                 // restore unspent index
+                                const CCoins *pPrev = view.AccessCoins(input.prevout.hash);
+                                uint32_t restoreHeight = undo.nHeight ? undo.nHeight : (pPrev ? pPrev->nHeight : 0);
                                 addressUnspentIndex.push_back(make_pair(
                                     CAddressUnspentKey(AddressTypeFromDest(dest), destID, input.prevout.hash, input.prevout.n),
-                                    CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, undo.nHeight)));
+                                    CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, restoreHeight)));
 
                                 // Restore reserve currency balances (undo spending) for PBaaS
                                 if (fCurrencyIndex && isPBaaS)
@@ -3648,9 +3851,11 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                                     prevout.nValue * -1));
 
                                 // restore unspent index
+                                const CCoins *pPrev = view.AccessCoins(input.prevout.hash);
+                                uint32_t restoreHeight = undo.nHeight ? undo.nHeight : (pPrev ? pPrev->nHeight : 0);
                                 addressUnspentIndex.push_back(make_pair(
                                     CAddressUnspentKey(scriptType, addrHash, input.prevout.hash, input.prevout.n),
-                                    CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, undo.nHeight)));
+                                    CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, restoreHeight)));
                             }
                         }
                     }
@@ -3828,12 +4033,15 @@ static int64_t nTimeTotal = 0;
 bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex, CCoinsViewCache& view, const CChainParams& chainparams, bool fJustCheck, bool fCheckPOW, bool updateCumulativeIndex)
 {
     uint32_t nHeight = pindex->GetHeight();
+    CBlock1TimeScope block1TimeScope(nHeight == 1 ? block.nTime : 0);
     if (KOMODO_STOPAT != 0 && nHeight > KOMODO_STOPAT)
     {
         return false;
     }
     //fprintf(stderr,"connectblock ht.%d\n",(int32_t)pindex->GetHeight());
     AssertLockHeld(cs_main);
+
+    ConnectedChains.pendingFinalityCandidates.clear();
 
     // either set at activate best chain or when we connect block 1
     if (nHeight == 1)
@@ -3847,6 +4055,16 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     if (CConstVerusSolutionVector::GetVersionByHeight(nHeight) >= CActivationHeight::ACTIVATE_PBAAS)
     {
         ConnectedChains.ConfigureEthBridge();
+
+        if (nHeight > 1 &&
+            IsAfterSecondBridgeCleanupWindowStarts(pindex->nTime))
+        {
+            uint32_t mmrSize = pindex->pprev->GetHeight() + 1;
+            if (block.GetPrevMMRRoot() != ChainMerkleMountainView(chainActive.GetMMR(), mmrSize).GetRoot())
+            {
+                return state.DoS(100, error("%s: header prevMMRRoot mismatch at height %u", __func__, nHeight), REJECT_INVALID, "bad-prevmmrroot");
+            }
+        }
     }
 
     bool fExpensiveChecks = true;
@@ -4124,7 +4342,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                   chainActive.Height() >= pindex->GetHeight()) &&
                  !ContextualCheckTransaction(tx, state, chainparams, nHeight, 10)) ||
                 (!(tx.IsCoinBase() || isPosTx || chainActive.Height() >= pindex->GetHeight()) &&
-                 !AcceptToMemoryPoolInt(mempool, state, tx, false, !ConnectedChains.IsEnhancedDustCheck(nHeight), &missingInputs, false, 10, nHeight, 0) &&
+                 !AcceptToMemoryPoolInt(mempool, state, tx, false, !ConnectedChains.IsEnhancedDustCheck(nHeight), &missingInputs, false, 10, nHeight, 0, false) &&
                  !(state.GetRejectReason() == "already in mempool" ||
                    state.GetRejectReason() == "already have coins") &&
                  !(state.GetRejectReason() == "staking" &&
@@ -4132,10 +4350,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                    nHeight < 1800000)))
             {
                 LogPrintf("%s: ERROR: %s\nBlock %s rejected\n", __func__, state.GetRejectReason().c_str(), block.GetHash().GetHex().c_str());
-                if (state.GetRejectReason() != "unable to get last confirmed notarization" &&
-                    state.IsInvalid())
+
+                if (!state.IsInvalid() && !state.IsError() && state.GetRejectCode() != REJECT_TRANSIENT)
                 {
-                    InvalidBlockFound(pindex, state, Params());
+                    state.DoS(0, false, REJECT_INVALID, "bad-txns-rejected-without-state");
                 }
                 return false; // Failure reason has been set in validation state object
             }
@@ -4149,6 +4367,10 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
 
             if (isPBaaS && (rtxd.flags & (rtxd.IS_IMPORT | rtxd.IS_RESERVETRANSFER | rtxd.IS_EXPORT | rtxd.IS_IDENTITY_DEFINITION | rtxd.IS_CURRENCY_DEFINITION)))
             {
+                // currency definitions reached so far in this transaction, by ID: output number and definition. A lookup that
+                // misses the chain is served only for a later output (a definecurrency carries its launch transfers after its definitions)
+                std::map<uint160, std::pair<int32_t, CCurrencyDefinition>> txDefs;
+
                 // go through all outputs and record all currency and identity definitions, either import-based definitions or
                 // identity reservations to check for collision, which is disallowed
                 for (int j = 0; j < tx.vout.size(); j++)
@@ -4208,6 +4430,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                 {
                                     newThisChain = curDef;
                                     currencyDefinitions.insert(curDef.GetID());
+                                    txDefs[curDef.GetID()] = {j, curDef};
                                 }
                                 else if (curDef.IsValid())
                                 {
@@ -4216,6 +4439,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                         return state.DoS(10, error("%s: attempt to submit block with invalid or duplicate currency definitions", __func__), REJECT_INVALID, "bad-txns-dup-currency");
                                     }
                                     currencyDefinitions.insert(curDef.GetID());
+                                    txDefs[curDef.GetID()] = {j, curDef};
                                 }
                                 break;
                             }
@@ -4244,15 +4468,21 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                             {
                                 // make sure we don't export the same identity or currency to the same destination more than once in any block
                                 // we cover the single block case here, and the protocol for each must reject anything invalid on prior blocks
-                                CCrossChainExport ccx;
+                                CCrossChainExport ccx(p.vData[0]);
                                 int primaryExportOut;
                                 int32_t nextOutput;
                                 CPBaaSNotarization exportNotarization;
-                                CCurrencyDefinition destSystem;
                                 std::vector<CReserveTransfer> reserveTransfers;
-                                if ((ccx = CCrossChainExport(p.vData[0])).IsValid() &&
-                                    !(ccx.IsSupplemental() || ccx.IsSystemThreadExport()) &&
-                                    (destSystem = ConnectedChains.GetCachedCurrency(ccx.destSystemID)).IsValid() &&
+
+                                bool checkExport = ccx.IsValid() && !(ccx.IsSupplemental() || ccx.IsSystemThreadExport());
+                                CCurrencyDefinition destSystem = checkExport ? ConnectedChains.GetCachedCurrency(ccx.destSystemID) : CCurrencyDefinition();
+                                auto defIt = txDefs.find(ccx.destSystemID);
+                                if (checkExport && !destSystem.IsValid() && defIt != txDefs.end() && defIt->second.first < j)
+                                {
+                                    destSystem = defIt->second.second;
+                                }
+
+                                if (destSystem.IsValid() &&
                                     (destSystem.IsGateway() || destSystem.IsPBaaSChain()) &&
                                     destSystem.SystemOrGatewayID() != ASSETCHAINS_CHAINID &&
                                     ccx.GetExportInfo(tx, j, primaryExportOut, nextOutput, exportNotarization, reserveTransfers, state,
@@ -4313,7 +4543,18 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                     }
                                     uint160 destCurrencyID = rt.GetImportCurrency();
                                     CCurrencyDefinition destCurrency = ConnectedChains.GetCachedCurrency(destCurrencyID);
+                                    auto defIt = txDefs.find(destCurrencyID);
+                                    if (!destCurrency.IsValid() && defIt != txDefs.end() && defIt->second.first < j)
+                                    {
+                                        destCurrency = defIt->second.second;
+                                    }
                                     CCurrencyDefinition destSystem = ConnectedChains.GetCachedCurrency(destCurrency.SystemOrGatewayID());
+                                    auto sysIt = txDefs.find(destCurrency.SystemOrGatewayID());
+                                    if (!destSystem.IsValid() && sysIt != txDefs.end() && sysIt->second.first < j)
+                                    {
+                                        // a new chain is its own system
+                                        destSystem = sysIt->second.second;
+                                    }
                                     CCurrencyDefinition secondLegSystem;
 
                                     if (!destCurrency.IsValid() || !destSystem.IsValid())
@@ -4325,6 +4566,12 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                     if (rt.destination.HasGatewayLeg() && rt.destination.gatewayID != destSystem.GetID())
                                     {
                                         secondLegSystem = ConnectedChains.GetCachedCurrency(rt.destination.gatewayID);
+                                        auto slsIt = txDefs.find(rt.destination.gatewayID);
+                                        if (!secondLegSystem.IsValid() && slsIt != txDefs.end() && slsIt->second.first < j)
+                                        {
+                                            // a next-leg system defined earlier in this transaction
+                                            secondLegSystem = slsIt->second.second;
+                                        }
                                         if (!secondLegSystem.IsValid())
                                         {
                                             if (LogAcceptCategory("crosschainexports"))
@@ -4338,8 +4585,8 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                         }
                                     }
 
-                                    if (++exportTransferCount[destCurrencyID].first > destSystem.MaxTransferExportCount() ||
-                                        (exportTransferCount[destCurrencyID].second += oneOut.scriptPubKey.size()) > destSystem.MaxTransferExportSize())
+                                    if (++exportTransferCount[destCurrencyID].first > std::min(destSystem.MaxTransferExportCount(pindex->nTime), destCurrency.MaxTransferExportCount(pindex->nTime)) ||
+                                        (exportTransferCount[destCurrencyID].second += oneOut.scriptPubKey.size()) > std::min(destSystem.MaxTransferExportSize(), destCurrency.MaxTransferExportSize()))
                                     {
                                         return state.DoS(10, error("%s: attempt to submit block with too many transfers exporting to %s", __func__, EncodeDestination(CIdentityID(destCurrencyID)).c_str()), REJECT_INVALID, "bad-txns-too-many-transfers");
                                     }
@@ -4354,18 +4601,18 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                         int32_t exportShiftCount = IsAfterBridgeCleanupWindowStarts(pindex->nTime) ? 1 : 0;
                                         secondLegID = secondLegSystem.SystemOrGatewayID();
                                         if (secondLegID.IsNull() ||
-                                            ++exportTransferCount[secondLegID].first > (secondLegSystem.MaxTransferExportCount() >> exportShiftCount) ||
+                                            ++exportTransferCount[secondLegID].first > (secondLegSystem.MaxTransferExportCount(pindex->nTime) >> exportShiftCount) ||
                                             (exportTransferCount[secondLegID].second += rt.NextLegSizeAttribution(oneOut.scriptPubKey.size())) > (secondLegSystem.MaxTransferExportSize() >> exportShiftCount))
                                         {
                                             return state.DoS(10, error("%s: attempt to submit block with too many transfers exporting to %s", __func__, EncodeDestination(CIdentityID(secondLegID)).c_str()), REJECT_INVALID, "bad-txns-too-many-transfers");
                                         }
                                     }
 
-                                    if (rt.IsCurrencyExport() && ++currencyExportTransferCount[destCurrencyID] > destSystem.MaxCurrencyDefinitionExportCount())
+                                    if (rt.IsCurrencyExport() && ++currencyExportTransferCount[destCurrencyID] > std::min(destSystem.MaxCurrencyDefinitionExportCount(), destCurrency.MaxCurrencyDefinitionExportCount()))
                                     {
                                         return state.DoS(10, error("%s: attempt to submit block with too many currency definition transfers exporting to %s", __func__, EncodeDestination(CIdentityID(destCurrencyID)).c_str()), REJECT_INVALID, "bad-txns-too-many-currency-transfers");
                                     }
-                                    if (rt.IsIdentityExport() && ++identityExportTransferCount[destCurrencyID] > destSystem.MaxIdentityDefinitionExportCount())
+                                    if (rt.IsIdentityExport() && ++identityExportTransferCount[destCurrencyID] > std::min(destSystem.MaxIdentityDefinitionExportCount(), destCurrency.MaxIdentityDefinitionExportCount()))
                                     {
                                         return state.DoS(10, error("%s: attempt to submit block with too many identity definition transfers exporting to %s", __func__, EncodeDestination(CIdentityID(destCurrencyID)).c_str()), REJECT_INVALID, "bad-txns-too-many-identity-transfers");
                                     }
@@ -4831,12 +5078,14 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                     }
                 }
 
-                UniValue jsonTx(UniValue::VOBJ);
-                TxToUniv(tx, uint256(), jsonTx);
-                LogPrint("notarization", "%s: coinbase tx: %s\n", __func__, jsonTx.write(1,2).c_str());
-                LogPrint("notarization", "%s: coinbase rtxd: %s\n", __func__, rtxd.ToUniValue().write(1,2).c_str());
-                LogPrint("notarization", "%s: nativeFees: %ld, reserve fees: %s\nextra coinbase outputs: %s\n", __func__, nFees, totalReserveTxFees.ToUniValue().write(1,2).c_str(), validExtraCoinbaseOutputs.ToUniValue().write(1,2).c_str());
-                //*/
+                if (LogAcceptCategory("notarization"))
+                {
+                    UniValue jsonTx(UniValue::VOBJ);
+                    TxToUniv(tx, uint256(), jsonTx);
+                    LogPrintf("%s: coinbase tx: %s\n", __func__, jsonTx.write(1,2).c_str());
+                    LogPrintf("%s: coinbase rtxd: %s\n", __func__, rtxd.ToUniValue().write(1,2).c_str());
+                    LogPrintf("%s: nativeFees: %ld, reserve fees: %s\nextra coinbase outputs: %s\n", __func__, nFees, totalReserveTxFees.ToUniValue().write(1,2).c_str(), validExtraCoinbaseOutputs.ToUniValue().write(1,2).c_str());
+                }
             }
             else if (!isVerusActive)
             {
@@ -5028,6 +5277,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                 intersectMap.valueMap[VERUS_CHAINID] = 1;
             }
             if (!(feePool = CFeePool(block.vtx[0])).IsValid() ||
+                feePool.reserveValues.HasNegative() ||
                 (feePoolVal = feePool.reserveValues.valueMap[ASSETCHAINS_CHAINID]) < (feePoolCheckVal - rewardFees) ||
                 feePoolVal > feePoolCheckVal ||
                 (!isVerusActive &&
@@ -5108,7 +5358,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
             __func__,
             block.vtx[0].GetValueOut(),
             nativeBlockReward,
-            block.vtx[0].GetReserveValueOut().ToUniValue().write(1,2).c_str(),
+            reserveValueOut.ToUniValue().write(1,2).c_str(),
             validExtraCoinbaseOutputs.ToUniValue().write(1,2).c_str());
         if ( ASSETCHAINS_SYMBOL[0] != 0 || pindex->GetHeight() >= KOMODO_NOTARIES_HEIGHT1 || block.vtx[0].vout[0].nValue > nativeBlockReward )
         {
@@ -5133,52 +5383,42 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                             REJECT_INVALID, "bad-cb-amount");
     }
 
-    // if the new block hits the update time for the next version, set it in height
-    // alternately, to handle reorgs, if this new block is legitimately version 7 when a non-explicit height setting
-    // says it should be version 8, reset height to default
-    bool setSolutionV8 = false;
-    bool resetSolutionV8 = false;
-    bool isSol8HeightExplicit = false;
-    uint32_t curSolVersion = CConstVerusSolutionVector::Version(pindex->nSolution.nSolution());
-    uint32_t solV8Height = CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(CActivationHeight::SOLUTION_VERUSV8, &isSol8HeightExplicit);
-    uint32_t solVersionByHeight = CConstVerusSolutionVector::activationHeight.ActiveVersion(pindex->GetHeight());
-    if (!isSol8HeightExplicit &&
-        solVersionByHeight > CActivationHeight::SOLUTION_VERUSV6 &&
-        (pindex->pprev->nTime < PBAAS_VERSION8_SOLUTION_TIME_START ||
-         CConstVerusSolutionVector::Version(pindex->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7))
+    // time-activated solution versions. the header check has already held the version to the rule; it is re-checked here
+    // from the same two headers, then the height table learns or forgets the switch for the height-only readers: when the
+    // parent is before a version's start time (or not yet at version 7), a block at or past the start is the switch block
+    // and the table learns this height; a block before the start at a height the table had learned forgets it (reorg)
+    std::vector<std::pair<int32_t, int32_t>> solVersionHeightUpdates;
+    if (CConstVerusSolutionVector::activationHeight.ActiveVersion(pindex->GetHeight()) > CActivationHeight::SOLUTION_VERUSV6)
     {
-        if (pindex->nTime >= PBAAS_VERSION8_SOLUTION_TIME_START)
+        uint32_t curSolVersion = CConstVerusSolutionVector::Version(pindex->nSolution.nSolution());
+        uint32_t prevSolVersion = CConstVerusSolutionVector::Version(pindex->pprev->nSolution.nSolution());
+        int32_t ruleVersion = CConstVerusSolutionVector::activationHeight.RuleVersion(nHeight, pindex->nTime, pindex->pprev->nTime, prevSolVersion);
+        if (curSolVersion != ruleVersion)
         {
-            if (curSolVersion == CActivationHeight::SOLUTION_VERUSV8)
-            {
-                if (solV8Height != nHeight)
-                {
-                    setSolutionV8 = true;
-                }
-            }
-            else
-            {
-                return state.DoS(100,
-                                 error("ConnectBlock(): wrong block solution version (actual=%d vs expected=%d)",
-                                    CConstVerusSolutionVector::Version(pindex->nSolution.nSolution()), CActivationHeight::SOLUTION_VERUSV8),
-                                 REJECT_INVALID, "bad-solution-version");
-            }
+            return state.DoS(100,
+                             error("ConnectBlock(): wrong block solution version (actual=%d vs expected=%d)", curSolVersion, ruleVersion),
+                             REJECT_INVALID, "bad-solution-version");
         }
-        else if (pindex->nTime < PBAAS_VERSION8_SOLUTION_TIME_START)
+        for (auto &oneStart : CConstVerusSolutionVector::activationHeight.timeStarts)
         {
-            if (curSolVersion < CActivationHeight::SOLUTION_VERUSV8)
+            const int32_t v = oneStart.first;
+            const uint32_t timeStart = oneStart.second;
+            if (!CConstVerusSolutionVector::activationHeight.IsTimeActivated(v) ||
+                !(pindex->pprev->nTime < timeStart || prevSolVersion < CActivationHeight::SOLUTION_VERUSV7))
             {
-                if (solV8Height != CActivationHeight::DEFAULT_UPGRADE_HEIGHT)
+                continue;   // not a switch candidate for this version
+            }
+            uint32_t vHeight = CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(v);
+            if (pindex->nTime >= timeStart)
+            {
+                if (vHeight != nHeight)
                 {
-                    resetSolutionV8 = true;
+                    solVersionHeightUpdates.push_back({v, (int32_t)nHeight});
                 }
             }
-            else
+            else if (vHeight != CActivationHeight::DEFAULT_UPGRADE_HEIGHT)
             {
-                return state.DoS(100,
-                                 error("ConnectBlock(): invalid block solution version (actual=%d vs expected=%d)",
-                                    CConstVerusSolutionVector::Version(pindex->nSolution.nSolution()), CActivationHeight::SOLUTION_VERUSV7),
-                                 REJECT_INVALID, "bad-solution-version");
+                solVersionHeightUpdates.push_back({v, CActivationHeight::DEFAULT_UPGRADE_HEIGHT});
             }
         }
     }
@@ -5221,17 +5461,17 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         setDirtyBlockIndex.insert(pindex);
     }
 
-    if (setSolutionV8)
+    for (auto &oneUpdate : solVersionHeightUpdates)
     {
-        printf("%s: Setting activation height for version 8 solution to block height %u\n", __func__, pindex->GetHeight());
-        LogPrintf("%s: Setting activation height for version 8 solution to block height %u\n", __func__, pindex->GetHeight());
-        CConstVerusSolutionVector::activationHeight.SetActivationHeight(CActivationHeight::SOLUTION_VERUSV8, pindex->GetHeight(), false);
-    }
-    else if (resetSolutionV8)
-    {
-        printf("%s: Resetting activation height for version 8 solution to default (pending time activation) height %u\n", __func__, CActivationHeight::DEFAULT_UPGRADE_HEIGHT);
-        LogPrintf("%s: Resetting activation height for version 8 solution to default (pending time activation) height %u\n", __func__, CActivationHeight::DEFAULT_UPGRADE_HEIGHT);
-        CConstVerusSolutionVector::activationHeight.SetActivationHeight(CActivationHeight::SOLUTION_VERUSV8, CActivationHeight::DEFAULT_UPGRADE_HEIGHT, false);
+        if (oneUpdate.second == CActivationHeight::DEFAULT_UPGRADE_HEIGHT)
+        {
+            LogPrintf("%s: Resetting activation height for version %d solution to default (pending time activation)\n", __func__, oneUpdate.first);
+        }
+        else
+        {
+            LogPrintf("%s: Setting activation height for version %d solution to block height %d\n", __func__, oneUpdate.first, oneUpdate.second);
+        }
+        CConstVerusSolutionVector::activationHeight.SetActivationHeight(oneUpdate.first, oneUpdate.second, false);
     }
 
     if (fTxIndex)
@@ -5320,6 +5560,31 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
             return AbortNode(state, "Failed to write blockhash index");
     }
     // END insightexplorer
+
+    if (ConnectedChains.pendingFinalityCandidates.size())
+    {
+        for (auto &candidate : ConnectedChains.pendingFinalityCandidates)
+        {
+            LOCK(ConnectedChains.cs_mergemining);
+            if (ConnectedChains.notarySystems.find(candidate.second.currencyID) != ConnectedChains.notarySystems.end())
+            {
+                CPBaaSNotarization &current = ConnectedChains.notarySystems[candidate.second.currencyID].lastConfirmedNotarization;
+                if (((!current.IsValid() ||
+                      !current.proofRoots.count(ASSETCHAINS_CHAINID)) &&
+                      candidate.second.proofRoots.count(ASSETCHAINS_CHAINID)) ||
+                    (current.IsValid() &&
+                     current.proofRoots.count(ASSETCHAINS_CHAINID) &&
+                     current.proofRoots[ASSETCHAINS_CHAINID].rootHeight < candidate.second.proofRoots[ASSETCHAINS_CHAINID].rootHeight &&
+                     (!current.proofRoots.count(candidate.second.currencyID) ||
+                      (candidate.second.proofRoots.count(candidate.second.currencyID) &&
+                       current.proofRoots[candidate.second.currencyID].rootHeight <= candidate.second.proofRoots[candidate.second.currencyID].rootHeight))))
+                {
+                    current = candidate.second;
+                }
+            }
+        }
+        ConnectedChains.pendingFinalityCandidates.clear();
+    }
 
     if (newThisChain.IsValid())
     {
@@ -5552,7 +5817,7 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
         if ( block.GetHash() == notarizedhash )
         {
             fprintf(stderr,"DisconnectTip trying to disconnect notarized block at ht.%d\n",(int32_t)pindexDelete->GetHeight());
-            return(false);
+            return state.Error(strprintf("DisconnectTip: refusing to disconnect finalized block at height %d", pindexDelete->GetHeight()));
         }
     }
 
@@ -5564,10 +5829,9 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
         CCoinsViewCache view(pcoinsTip);
         // insightexplorer: update indices (true)
         if (DisconnectBlock(block, state, pindexDelete, view, chainparams, true) != DISCONNECT_OK)
-            return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
+            return state.Error(strprintf("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString()));
         assert(view.Flush());
     }
-    pindexDelete->segid = -2;
     pindexDelete->newcoins = 0;
     pindexDelete->zfunds = 0;
     pindexDelete->maturity = 0;
@@ -5609,7 +5873,13 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
                 {
                     continue;
                 }
-                AcceptToMemoryPool(mempool, stateDummy, tx, true, true, NULL);
+                if (!AcceptToMemoryPool(mempool, stateDummy, tx, true, true, NULL))
+                {
+                    // a resurrected transaction that no longer validates must not leave spenders of its
+                    // outputs behind in the mempool
+                    std::list<CTransaction> removed;
+                    mempool.remove(tx, removed, true);
+                }
             }
             // if this is a staking tx, and we are on Verus Sapling with nothing at stake solution,
             // save staking tx as a possible cheat
@@ -5718,20 +5988,35 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     LogPrint("bench", "  - Writing chainstate: %.2fms [%.2fs]\n", (nTime5 - nTime4) * 0.001, nTimeChainState * 0.000001);
 
     list<CTransaction> txConflicted;
+    list<CTransaction> txEvicted;
     {
         LOCK(mempool.cs);
         // Remove conflicting transactions from the mempool.
         mempool.removeForBlock(pblock->vtx, pindexNew->GetHeight(), txConflicted, !IsInitialBlockDownload(chainparams));
         // Remove transactions that expire at new block height from mempool
-        mempool.removeExpired(pindexNew->GetHeight());
+        mempool.removeExpired(pindexNew->GetHeight(), txEvicted);
+        // Enforce memory and age limits now that the block's own transactions are out of the pool
+        mempool.LimitSize((size_t)GetArg("-maxmempool", CTxMemPool::DEFAULT_MAX_MEMPOOL_SIZE) * (1024 * 1024),
+                        GetArg("-mempoolexpiry", CTxMemPool::DEFAULT_MEMPOOL_EXPIRY_HOURS) * 60 * 60,
+                        txEvicted);
     }
 
     // Update chainActive & related variables.
     UpdateTip(pindexNew, chainparams);
 
+    if (!IsInitialBlockDownload(chainparams))
+    {
+        ConnectedChains.CheckOracleUpgrades(pindexNew->GetHeight());
+    }
+
     // Tell wallet about transactions that went from mempool
     // to conflicted:
     BOOST_FOREACH(const CTransaction &tx, txConflicted) {
+        SyncWithWallets(tx, NULL);
+    }
+    // ... and about transactions the mempool dropped as expired or evicted, so the wallet
+    // recomputes what their inputs and outputs contribute:
+    BOOST_FOREACH(const CTransaction &tx, txEvicted) {
         SyncWithWallets(tx, NULL);
     }
     // ... and about transactions that got confirmed:
@@ -5822,6 +6107,30 @@ static void PruneBlockIndexCandidates() {
     while (it != setBlockIndexCandidates.end() && setBlockIndexCandidates.value_comp()(*it, chainActive.LastTip())) {
         setBlockIndexCandidates.erase(it++);
     }
+
+    // a data-less PoS header at or below the tip lost its race or never had one; its sender's charge is released
+    // (the entry itself stays, inert). The map holds at most the per-peer budgets plus the historical cap, so this is short
+    for (auto it = mapDatalessPosExtras.begin(); it != mapDatalessPosExtras.end();)
+    {
+        auto idxIt = mapBlockIndex.find(it->first);
+        if (it->second != -1 &&
+            (idxIt == mapBlockIndex.end() || !idxIt->second || idxIt->second->GetHeight() <= chainActive.Height()))
+        {
+            if (CNodeState *nodestate = State(it->second))
+            {
+                if (nodestate->nDatalessPosExtras)
+                {
+                    nodestate->nDatalessPosExtras--;
+                }
+            }
+            it = mapDatalessPosExtras.erase(it);
+        }
+        else
+        {
+            it++;
+        }
+    }
+
     // Either the current tip or a successor of it we're working towards is left in setBlockIndexCandidates.
     assert(!setBlockIndexCandidates.empty());
 }
@@ -5939,8 +6248,7 @@ static bool ActivateBestChainStep(CValidationState& state, const CChainParams& c
             if ( !DisconnectTip(state, chainparams) )
                 break;
         }
-        fprintf(stderr,"reached rewind.%d, best to do: ./verus -ac_name=%s stop\n",KOMODO_REWIND,ASSETCHAINS_SYMBOL);
-        sleep(20);
+        fprintf(stderr,"reached rewind target.%d\n",KOMODO_REWIND);
         fprintf(stderr,"resuming normal operations\n");
         KOMODO_REWIND = 0;
         if (pindexMostWork->GetHeight() > chainActive.Height())
@@ -5966,8 +6274,11 @@ static bool ActivateBestChainStep(CValidationState& state, const CChainParams& c
         }
         nHeight = nTargetHeight;
 
+        static std::map<uint256, int> blockTransientErrorMap;
+
         // Connect new blocks
         BOOST_REVERSE_FOREACH(CBlockIndex *pindexConnect, vpindexToConnect) {
+            uint256 curHash = pindexConnect->GetBlockHash();
             if (!ConnectTip(state, chainparams, pindexConnect, pindexConnect == pindexMostWork ? pblock : NULL)) {
                 if (state.IsInvalid()) {
                     // The block violates a consensus rule.
@@ -5978,10 +6289,34 @@ static bool ActivateBestChainStep(CValidationState& state, const CChainParams& c
                     fContinue = false;
                     break;
                 } else {
-                    // A system error occurred (disk space, database error, ...).
+                    // a block still ahead of our clock is not a system error of ours: take its chain out of the
+                    // candidates so the next best chain connects; a child arriving later, or a restart, puts it
+                    // back once it is due
+                    if (pindexConnect->GetBlockTime() > GetTime() + 60)
+                    {
+                        LogPrint("net", "%s: block %s is ahead of our time, deferring its chain\n", __func__, curHash.GetHex().c_str());
+                        setBlockIndexCandidates.erase(pindexMostWork);
+                        for (CBlockIndex *pindexDefer : vpindexToConnect)
+                        {
+                            setBlockIndexCandidates.erase(pindexDefer);
+                        }
+                        state = CValidationState();
+                        fContinue = false;
+                        break;
+                    }
+
+                    // A system error occurred (disk space, database error, ...)
+                    if (++blockTransientErrorMap[curHash] >= 10 && (blockTransientErrorMap[curHash] % 10) == 0)
+                    {
+                        // we've failed to validate this block 10 times due to transient errors, start complaining loudly in the log
+                        // to make it diagnosible
+                        LogPrintf("%s: Rejecting block %s, %d times with error %s. Potential corruption or stall.\n",
+                                    __func__, curHash.GetHex().c_str(), blockTransientErrorMap[curHash], state.GetRejectReason().c_str());
+                    }
                     return false;
                 }
             } else {
+                blockTransientErrorMap.clear();
                 PruneBlockIndexCandidates();
                 if (!pindexOldTip || chainActive.Tip()->chainPower > pindexOldTip->chainPower) {
                     // We're in a better position than we were. Return temporarily to release the lock.
@@ -6075,6 +6410,16 @@ bool InvalidateBlock(CValidationState& state, const CChainParams& chainparams, C
 {
     AssertLockHeld(cs_main);
 
+    CProofRoot finalizedRoot = ConnectedChains.FinalizedChainRoot();
+    if (finalizedRoot.IsValid() && chainActive.Contains(pindex))
+    {
+        auto finalizedIt = mapBlockIndex.find(finalizedRoot.blockHash);
+        if (finalizedIt != mapBlockIndex.end() && chainActive.Contains(finalizedIt->second) && finalizedIt->second->GetHeight() >= pindex->GetHeight())
+        {
+            return state.Error("Cannot invalidate a block at or below the finalized root");
+        }
+    }
+
     // Mark the block itself as invalid.
     pindex->nStatus |= BLOCK_FAILED_VALID;
     setDirtyBlockIndex.insert(pindex);
@@ -6093,7 +6438,6 @@ bool InvalidateBlock(CValidationState& state, const CChainParams& chainparams, C
             return false;
         }
     }
-    //LimitMempoolSize(mempool, GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000, GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
 
     // The resulting new best tip may not be in setBlockIndexCandidates anymore, so
     // add it again.
@@ -6142,6 +6486,20 @@ bool ReconsiderBlock(CValidationState& state, CBlockIndex *pindex) {
         pindex = pindex->pprev;
     }
     return true;
+}
+
+// chain power of a block from its parent's. From the first solution version 9 block on, bit 255 of the stake is
+// cleared: it is the credit of one degenerate PoS block (stake target 1) in VRSC history and it zeroed the stake term
+// of every comparison since. Version 8 powers keep it, so their comparison is exactly as before, and the proof roots'
+// compact power (the low 128 bits of stake) is unaffected either way.
+static CChainPower AccumulatedChainPower(CBlockIndex *pindex)
+{
+    CChainPower result = (pindex->pprev ? CChainPower(pindex) + pindex->pprev->chainPower : CChainPower(pindex)) + GetBlockProof(*pindex);
+    if (result.stakeWeighted)
+    {
+        result.chainStake &= ~(arith_uint256(1) << 255);
+    }
+    return result;
 }
 
 CBlockIndex* AddToBlockIndex(const CBlockHeader& block)
@@ -6201,12 +6559,29 @@ CBlockIndex* AddToBlockIndex(const CBlockHeader& block)
         else fprintf(stderr,"unexpected null pprev %s\n",hash.ToString().c_str());
         pindexNew->BuildSkip();
     }
-    pindexNew->chainPower = (pindexNew->pprev ? CChainPower(pindexNew) + pindexNew->pprev->chainPower : CChainPower(pindexNew)) + GetBlockProof(*pindexNew);
+    pindexNew->chainPower = AccumulatedChainPower(pindexNew);
     pindexNew->RaiseValidity(BLOCK_VALID_TREE);
     if (pindexBestHeader == NULL || pindexBestHeader->chainPower < pindexNew->chainPower)
         pindexBestHeader = pindexNew;
 
-    setDirtyBlockIndex.insert(pindexNew);
+    // a PoS-format header carries its stake proof (source output and entropy headers) and can be checked against our chain, but
+    // any sibling can carry a copy of a real block's proof: only the body's stake transaction shows which header is real. Until a
+    // body arrives it is not written to the disk index, unless a child header is indexed over it (the loader builds a placeholder
+    // for a missing parent, so a persisted child must never reload over an unpersisted parent); every other header is written as before
+    if (block.IsVerusPOSBlock())
+    {
+        pindexNew->statusFlags |= CBlockIndex::POS_DATALESS_DEFERRED;
+    }
+    else
+    {
+        setDirtyBlockIndex.insert(pindexNew);
+    }
+    if (pindexNew->pprev && (pindexNew->pprev->statusFlags & CBlockIndex::POS_DATALESS_DEFERRED))
+    {
+        pindexNew->pprev->statusFlags &= ~CBlockIndex::POS_DATALESS_DEFERRED;
+        setDirtyBlockIndex.insert(pindexNew->pprev);
+    }
+
     //fprintf(stderr,"added to block index %s %p\n",hash.ToString().c_str(),pindexNew);
     mi->second = pindexNew;
     return pindexNew;
@@ -6283,6 +6658,34 @@ bool ReceivedBlockTransactions(
     pindexNew->nDataPos = pos.nPos;
     pindexNew->nUndoPos = 0;
     pindexNew->nStatus |= BLOCK_HAVE_DATA;
+
+    // a PoS-format header that gains its body no longer counts against its parent or its sender, and is written to disk below
+    pindexNew->statusFlags &= ~CBlockIndex::POS_DATALESS_DEFERRED;
+    if (pindexNew->statusFlags & CBlockIndex::POS_DATALESS_COUNTED)
+    {
+        pindexNew->statusFlags &= ~CBlockIndex::POS_DATALESS_COUNTED;
+        if (pindexNew->pprev && pindexNew->pprev->nDatalessPosChildren)
+        {
+            pindexNew->pprev->nDatalessPosChildren--;
+        }
+        auto extraIt = mapDatalessPosExtras.find(pindexNew->GetBlockHash());
+        if (extraIt != mapDatalessPosExtras.end())
+        {
+            if (extraIt->second == -1)
+            {
+                nDatalessPosHistoricalExtras--;
+            }
+            else if (CNodeState *nodestate = State(extraIt->second))
+            {
+                if (nodestate->nDatalessPosExtras)
+                {
+                    nodestate->nDatalessPosExtras--;
+                }
+            }
+            mapDatalessPosExtras.erase(extraIt);
+        }
+    }
+
     pindexNew->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
     setDirtyBlockIndex.insert(pindexNew);
 
@@ -6682,16 +7085,24 @@ bool ContextualCheckBlockHeader(
     // matching what local generation and merged block submission already require.
     // deliberately does not require the exact reserved tail that IsDescriptorValid does,
     // as consensus permits serialized remainders of 1 - 16
-    if (solutionVer >= CActivationHeight::ACTIVATE_PBAAS &&
-        CConstVerusSolutionVector::IsAdvancedSolution(block.nSolution))
+    if (solutionVer >= CActivationHeight::ACTIVATE_PBAAS)
     {
-        CPBaaSSolutionDescriptor d = CConstVerusSolutionVector::GetDescriptor(block.nSolution);
-        uint32_t reservedTail = CConstVerusSolutionVector::ReservedTail(block.nSolution);
-        uint64_t headerBytes = (uint64_t)d.numPBaaSHeaders * sizeof(CPBaaSBlockHeader);
-        if ((uint64_t)CConstVerusSolutionVector::OVERHEAD_SIZE + headerBytes + reservedTail > block.nSolution.size() ||
-            d.extraDataSize > CConstVerusSolutionVector::ExtraDataLen(block.nSolution, true))
+        if (CConstVerusSolutionVector::IsAdvancedSolution(block.nSolution))
         {
-            return state.DoS(100, error("%s: invalid solution descriptor", __func__), REJECT_INVALID, "invalid-solution-descriptor");
+            CPBaaSSolutionDescriptor d = CConstVerusSolutionVector::GetDescriptor(block.nSolution);
+            uint32_t reservedTail = CConstVerusSolutionVector::ReservedTail(block.nSolution);
+            uint64_t headerBytes = (uint64_t)d.numPBaaSHeaders * sizeof(CPBaaSBlockHeader);
+            if ((uint64_t)CConstVerusSolutionVector::OVERHEAD_SIZE + headerBytes + reservedTail > block.nSolution.size() ||
+                d.extraDataSize > CConstVerusSolutionVector::ExtraDataLen(block.nSolution, true))
+            {
+                return state.DoS(100, error("%s: invalid solution descriptor", __func__), REJECT_INVALID, "invalid-solution-descriptor");
+            }
+        }
+        if (CConstVerusSolutionVector::HasPBaaSHeader(block.nSolution) &&
+            IsAfterSecondBridgeCleanupWindowStarts(block.nTime) &&
+            !block.CheckNonCanonicalData(ASSETCHAINS_CHAINID))
+        {
+            return state.DoS(100, error("%s: no PBaaS header entry for this chain", __func__), REJECT_INVALID, "missing-chain-pbaas-header");
         }
     }
 
@@ -6729,10 +7140,12 @@ bool ContextualCheckBlock(
     const CChainParams& chainparams, CBlockIndex * const pindexPrev)
 {
     const int nHeight = pindexPrev == NULL ? 0 : pindexPrev->GetHeight() + 1;
+    CBlock1TimeScope block1TimeScope(nHeight == 1 ? block.nTime : 0);
+
     const Consensus::Params& consensusParams = chainparams.GetConsensus();
     bool sapling = consensusParams.NetworkUpgradeActive(nHeight, Consensus::UPGRADE_SAPLING);
 
-    if (block.nVersion != CBlockHeader::GetVersionByHeight(nHeight))
+    if (block.GetHash() != chainparams.GetConsensus().hashGenesisBlock && block.nVersion != CBlockHeader::GetVersionByHeight(nHeight))
     {
         printf("ERROR: block rejected as wrong version, version should be %d for block height %d\n", CBlockHeader::GetVersionByHeight(nHeight), nHeight);
         return state.DoS(10, error("%s: block header has incorrect version", __func__), REJECT_INVALID, "incorrect-block-version");
@@ -6744,28 +7157,28 @@ bool ContextualCheckBlock(
         uint32_t ver = CVerusSolutionVector(vch).Version();
 
         // we let some V3's slip by, so enforce correct version for all versions after V3
+        // from version 7 on, a version may switch on by block time where this chain gives it no explicit height. judge the
+        // header by the block and its parent alone, so every node reaches the same verdict whatever its own chain has taught
+        // the height table (a competing branch may have switched at a different height, and this block may be timed before
+        // its parent). ConnectBlock teaches the table the switch height for the height-only readers
         int solutionVersion = CConstVerusSolutionVector::GetVersionByHeight(nHeight);
-        bool isSol8HeightExplicit = false;
-        (void)CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(CActivationHeight::SOLUTION_VERUSV8, &isSol8HeightExplicit);
+        int ruleVersion = pindexPrev ?
+                            CConstVerusSolutionVector::activationHeight.RuleVersion(nHeight,
+                                                                                   block.nTime,
+                                                                                   pindexPrev->nTime,
+                                                                                   CConstVerusSolutionVector::Version(pindexPrev->nSolution.nSolution())) :
+                            solutionVersion;
 
-        // version 8 can upgrade based on time, so if height says it should be version 7, but it should be version 8,
-        // or height says it should be V8, but it is legitimately V7, let it pass if the time allows the version and adjust
-        // the height to account for reorgs and time differences. If this block passes all checks, the height will be properly set in ConnectBlock
-        if (!isSol8HeightExplicit &&
-            (ver == CActivationHeight::SOLUTION_VERUSV7 || ver == CActivationHeight::SOLUTION_VERUSV8) &&
-            ver != solutionVersion)
+        if (ruleVersion >= CActivationHeight::SOLUTION_VERUSV7)
         {
-            if (!((ver == CActivationHeight::SOLUTION_VERUSV7 &&
-                   block.nTime < PBAAS_VERSION8_SOLUTION_TIME_START) ||
-                  (ver == CActivationHeight::SOLUTION_VERUSV8 &&
-                   block.nTime >= PBAAS_VERSION8_SOLUTION_TIME_START)))
+            if (ver != ruleVersion)
             {
-                return state.DoS(10, error("%s: block header with incorrect version %d, should be %d", __func__, ver, solutionVersion), REJECT_INVALID, "incorrect-block-version");
+                return state.DoS(100, error("%s: block header with incorrect version %d, should be %d", __func__, ver, ruleVersion), REJECT_INVALID, "incorrect-block-version");
             }
         }
         else if (ver < CActivationHeight::SOLUTION_VERUSV2 || (solutionVersion > CActivationHeight::SOLUTION_VERUSV3 && ver != solutionVersion))
         {
-            return state.DoS(10, error("%s: block header has incorrect version %d, should be %d", __func__, ver, solutionVersion), REJECT_INVALID, "incorrect-block-version");
+            return state.DoS(100, error("%s: block header has incorrect version %d, should be %d", __func__, ver, solutionVersion), REJECT_INVALID, "incorrect-block-version");
         }
 
         if (block.IsVerusPOSBlock() && !verusCheckPOSBlock(false, &block, nHeight))
@@ -6855,9 +7268,10 @@ bool ContextualCheckBlock(
         }
 
         int nLockTimeFlags = STANDARD_LOCKTIME_VERIFY_FLAGS;
-        int64_t nLockTimeCutoff = (nLockTimeFlags & LOCKTIME_MEDIAN_TIME_PAST)
-        ? pindexPrev->GetMedianTimePast()
-        : block.GetBlockTime();
+        int64_t nLockTimeCutoff = ((nLockTimeFlags & LOCKTIME_MEDIAN_TIME_PAST) && pindexPrev) ?
+                                    pindexPrev->GetMedianTimePast() :
+                                    block.GetBlockTime();
+
         if (!IsFinalTx(tx, nHeight, nLockTimeCutoff)) {
             return state.DoS(10, error("%s: contains a non-final transaction", __func__), REJECT_INVALID, "bad-txns-nonfinal");
         }
@@ -6986,6 +7400,19 @@ static bool AcceptBlock(int32_t *futureblockp, const CBlock& block, CValidationS
         *futureblockp = true;
         return false;
     }
+
+    // the index entry was built from a header with this hash; the body must carry that header. The hash covers everything
+    // but the standard fields and the two MMR roots, which are compared here, both sides through the header accessor
+    CBlockHeader idxHdr = pindex->GetBlockHeader();
+    if (block.hashPrevBlock != idxHdr.hashPrevBlock || block.hashMerkleRoot != idxHdr.hashMerkleRoot ||
+        block.hashFinalSaplingRoot != idxHdr.hashFinalSaplingRoot || block.nBits != idxHdr.nBits ||
+        block.nNonce != idxHdr.nNonce || block.nTime != idxHdr.nTime || block.nVersion != idxHdr.nVersion ||
+        block.GetPrevMMRRoot() != idxHdr.GetPrevMMRRoot() || block.GetBlockMMRRoot() != idxHdr.GetBlockMMRRoot())
+    {
+        return state.DoS(100, error("%s: block header does not match index entry for %s", __func__, pindex->GetBlockHash().GetHex()),
+                         REJECT_INVALID, "header-index-mismatch");
+    }
+
     //fprintf(stderr,"acceptblockheader passed\n");
     // Try to process all requested blocks that we don't have, but only
     // process an unrequested block if it's new and has enough work to
@@ -7011,17 +7438,24 @@ static bool AcceptBlock(int32_t *futureblockp, const CBlock& block, CValidationS
 
     // See method docstring for why this is always disabled
     auto verifier = libzcash::ProofVerifier::Disabled();
-    if ((!CheckBlock(futureblockp, pindex->GetHeight(), pindex, block, state, chainparams, verifier, 0)) || !ContextualCheckBlock(block, state, chainparams, pindex->pprev))
+    if (!CheckBlock(futureblockp, pindex->GetHeight(), pindex, block, state, chainparams, verifier, 0) ||
+        !ContextualCheckBlock(block, state, chainparams, pindex->pprev))
     {
-        if ( *futureblockp == 0 )
-        {
-            if (state.IsInvalid() && !state.CorruptionPossible()) {
-                pindex->nStatus |= BLOCK_FAILED_VALID;
-                setDirtyBlockIndex.insert(pindex);
-            }
-            LogPrintf("AcceptBlock CheckBlock or ContextualCheckBlock error in block: %s\n", pindex->GetBlockHash().GetHex().c_str());
-            return false;
+        if (state.IsInvalid() && !state.CorruptionPossible()) {
+            pindex->nStatus |= BLOCK_FAILED_VALID;
+            setDirtyBlockIndex.insert(pindex);
         }
+        LogPrintf("AcceptBlock CheckBlock or ContextualCheckBlock error in block: %s\n", pindex->GetBlockHash().GetHex().c_str());
+        return false;
+    }
+
+    // a block timed more than 60 seconds ahead of our clock keeps its header in the index but is neither stored nor
+    // made a candidate; FindNextBlocksToDownload requests the body again when its time arrives and it is accepted then
+    if (*futureblockp != 0)
+    {
+        LogPrint("net", "%s: block %s is %d seconds ahead of our time, deferring\n", __func__,
+                 pindex->GetBlockHash().GetHex().c_str(), (int)(block.GetBlockTime() - GetTime()));
+        return false;
     }
 
     int nHeight = pindex->GetHeight();
@@ -7044,10 +7478,7 @@ static bool AcceptBlock(int32_t *futureblockp, const CBlock& block, CValidationS
 
     if (fCheckForPruning)
         FlushStateToDisk(state, FLUSH_STATE_NONE); // we just allocated more disk space for block files
-    if ( *futureblockp == 0 )
-        return true;
-    LogPrintf("AcceptBlock block from future error\n");
-    return false;
+    return true;
 }
 
 static bool IsSuperMajority(int minVersion, const CBlockIndex* pstart, unsigned nRequired, const Consensus::Params& consensusParams)
@@ -7155,11 +7586,12 @@ bool ProcessNewBlock(bool from_miner, int32_t height, CValidationState &state, c
     bool checked; uint256 hash; int32_t futureblock=0;
     auto verifier = libzcash::ProofVerifier::Disabled();
     hash = pblock->GetHash();
-    uint32_t nHeight = height != 0 ? height : komodo_block2height(pblock);
+    uint32_t nHeight;
 
     //fprintf(stderr,"ProcessBlock %d\n",(int32_t)chainActive.LastTip()->GetHeight());
     {
         LOCK(cs_main);
+        nHeight = height != 0 ? height : komodo_block2height(pblock);
         checked = CheckBlock(&futureblock, nHeight, 0, *pblock, state, chainparams, verifier, 0, true, false);
         bool fRequested = MarkBlockAsReceived(hash);
         fRequested |= fForceProcessing;
@@ -7227,6 +7659,7 @@ bool TestBlockValidity(CValidationState& state, const CChainParams& chainparams,
     auto verifier = libzcash::ProofVerifier::Disabled();
     // NOTE: CheckBlockHeader is called by CheckBlock
     int32_t futureblock;
+    KOMODO_CONNECTING = (int32_t)pindexPrev->GetHeight() + 1;
     if (ContextualCheckBlockHeader(block, state, chainparams, pindexPrev) &&
         CheckBlock(&futureblock,indexDummy.GetHeight(),0,block, state, chainparams, verifier, fCheckPOW, fCheckMerkleRoot) &&
         ContextualCheckBlock(block, state, chainparams, pindexPrev) &&
@@ -7235,7 +7668,7 @@ bool TestBlockValidity(CValidationState& state, const CChainParams& chainparams,
     {
         success = true;
     }
-    //assert(state.IsValid());
+    KOMODO_CONNECTING = -1;
 
     return success;
 }
@@ -7446,7 +7879,7 @@ bool static LoadBlockIndexDB()
     BOOST_FOREACH(const PAIRTYPE(int, CBlockIndex*)& item, vSortedByHeight)
     {
         CBlockIndex* pindex = item.second;
-        pindex->chainPower = (pindex->pprev ? CChainPower(pindex) + pindex->pprev->chainPower : CChainPower(pindex)) + GetBlockProof(*pindex);
+        pindex->chainPower = AccumulatedChainPower(pindex);
         // We can link the chain of blocks for which we've received transactions at some point.
         // Pruned nodes may have deleted the block.
         if (pindex->nTx > 0) {
@@ -7657,6 +8090,18 @@ CVerifyDB::~CVerifyDB()
 
 bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview, int nCheckLevel, int nCheckDepth)
 {
+    struct ChainStateScopeGuard {
+        int checkLevel;
+        ChainStateScopeGuard(int CheckLevel) : checkLevel(CheckLevel) {}
+        ~ChainStateScopeGuard()
+        {
+            if (checkLevel >= 3)
+            {
+                ConnectedChains.CheckOracleUpgrades();
+            }
+        }
+    };
+
     LOCK(cs_main);
     if (chainActive.Tip() == NULL || chainActive.Tip()->pprev == NULL)
         return true;
@@ -7675,6 +8120,9 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
     CValidationState state;
     // No need to verify JoinSplits twice
     auto verifier = libzcash::ProofVerifier::Disabled();
+
+    ChainStateScopeGuard scopeGuard(nCheckLevel);
+
     //fprintf(stderr,"start VerifyDB %u\n",(uint32_t)time(NULL));
     for (CBlockIndex* pindex = chainActive.Tip(); pindex && pindex->pprev; pindex = pindex->pprev)
     {
@@ -7736,12 +8184,6 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
                 return error("VerifyDB(): *** Error (%s) found unconnectable block at %d, hash=%s", state.GetRejectReason().c_str(), pindex->GetHeight(), pindex->GetBlockHash().ToString());
             }
         }
-    }
-
-    if (nCheckLevel >= 3)
-    {
-        // reset oracle notifications to the tip, if changed
-        ConnectedChains.CheckOracleUpgrades();
     }
 
     LogPrintf("No coin database inconsistencies in last %i blocks (%i transactions)\n", chainActive.Height() - pindexState->GetHeight(), nGoodTransactions);
@@ -8062,8 +8504,8 @@ bool LoadExternalBlockFile(const CChainParams& chainparams, FILE* fileIn, CDiskB
     int nLoaded = 0;
     try {
         // This takes over fileIn and calls fclose() on it in the CBufferedFile destructor
-        //CBufferedFile blkdat(fileIn, 2*MAX_BLOCK_SIZE, MAX_BLOCK_SIZE+8, SER_DISK, CLIENT_VERSION);
-        CBufferedFile blkdat(fileIn, 32*MAX_BLOCK_SIZE, MAX_BLOCK_SIZE+8, SER_DISK, CLIENT_VERSION);
+        CBufferedFile blkdat(fileIn, 2*MAX_BLOCK_SIZE, MAX_BLOCK_SIZE+8, SER_DISK, CLIENT_VERSION);
+
         uint64_t nRewind = blkdat.GetPos();
         while (!blkdat.eof()) {
             boost::this_thread::interruption_point();
@@ -8094,7 +8536,11 @@ bool LoadExternalBlockFile(const CChainParams& chainparams, FILE* fileIn, CDiskB
                 if (dbp)
                     dbp->nPos = nBlockPos;
                 blkdat.SetLimit(nBlockPos + nSize);
-                blkdat.SetPos(nBlockPos);
+                if (!blkdat.SetPos(nBlockPos))
+                {
+                    break;
+                }
+
                 CBlock block;
                 blkdat >> block;
                 nRewind = blkdat.GetPos();
@@ -8421,13 +8867,18 @@ bool static AlreadyHave(const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
         case MSG_TX:
         {
             assert(recentRejects);
-            if (chainActive.Tip()->GetBlockHash() != hashRecentRejectsChainTip)
+            if (!chainActive.LastTip())
+            {
+                return false;
+            }
+            uint256 lastBlockHash = chainActive.LastTip()->GetBlockHash();
+            if (lastBlockHash != hashRecentRejectsChainTip)
             {
                 // If the chain tip has changed previously rejected transactions
                 // might be now valid, e.g. due to a nLockTime'd tx becoming valid,
                 // or a double-spend. Reset the rejects filter and give those
                 // txs a second chance.
-                hashRecentRejectsChainTip = chainActive.Tip()->GetBlockHash();
+                hashRecentRejectsChainTip = lastBlockHash;
                 recentRejects->reset();
             }
 
@@ -8443,6 +8894,14 @@ bool static AlreadyHave(const CInv& inv) EXCLUSIVE_LOCKS_REQUIRED(cs_main)
     return true;
 }
 
+// in the future, this can be used as a gate for paid content serving
+enum class TxServeClass { ANNOUNCED, UNANNOUNCED };
+static TxServeClass ClassifyTxRequest(CNode *pfrom, const uint256 &txid)
+{
+    // relay lane: we announced it to this peer (inv or mempool response), or the peer is trusted
+    return (pfrom->fWhitelisted || pfrom->HasKnownTxId(txid)) ? TxServeClass::ANNOUNCED : TxServeClass::UNANNOUNCED;
+}
+
 void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParams)
 {
     int currentHeight = GetHeight();
@@ -8450,8 +8909,6 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
     std::deque<CInv>::iterator it = pfrom->vRecvGetData.begin();
 
     vector<CInv> vNotFound;
-
-    LOCK(cs_main);
 
     LogPrint("getdata", "%s\n", __func__);
 
@@ -8476,35 +8933,44 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                 LogPrint("getdata", "%s: inv %s\n", __func__, inv.type == MSG_BLOCK ? "MSG_BLOCK" : "MSG_FILTERED_BLOCK");
 
                 bool send = false;
-                BlockMap::iterator mi = mapBlockIndex.find(inv.hash);
-                if (mi != mapBlockIndex.end())
+                BlockMap::iterator mi;
+                bool blockHaveData = false;
                 {
-                    if (chainActive.Contains(mi->second)) {
-                        send = true;
-                    } else {
-                        static const int nOneMonth = 30 * 24 * 60 * 60;
-                        // To prevent fingerprinting attacks, only send blocks outside of the active
-                        // chain if they are valid, and no more than a month older (both in time, and in
-                        // best equivalent proof of work) than the best header chain we know about.
-                        send = mi->second->IsValid(BLOCK_VALID_SCRIPTS) && (pindexBestHeader != NULL) &&
-                            (pindexBestHeader->GetBlockTime() - mi->second->GetBlockTime() < nOneMonth) &&
-                            (GetBlockProofEquivalentTime(*pindexBestHeader, *mi->second, *pindexBestHeader, consensusParams) < nOneMonth);
-                        if (!send) {
-                            LogPrintf("%s: ignoring request from peer=%i for old block that isn't in the main chain\n", __func__, pfrom->GetId());
+                    LOCK(cs_main);
+                    mi = mapBlockIndex.find(inv.hash);
+                    if (mi != mapBlockIndex.end())
+                    {
+                        if (chainActive.Contains(mi->second)) {
+                            send = true;
+                        } else {
+                            static const int nOneMonth = 30 * 24 * 60 * 60;
+                            // To prevent fingerprinting attacks, only send blocks outside of the active
+                            // chain if they are valid, and no more than a month older (both in time, and in
+                            // best equivalent proof of work) than the best header chain we know about.
+                            send = mi->second->IsValid(BLOCK_VALID_SCRIPTS) && (pindexBestHeader != NULL) &&
+                                (pindexBestHeader->GetBlockTime() - mi->second->GetBlockTime() < nOneMonth) &&
+                                (GetBlockProofEquivalentTime(*pindexBestHeader, *mi->second, *pindexBestHeader, consensusParams) < nOneMonth);
+                            if (!send) {
+                                LogPrintf("%s: ignoring request from peer=%i for old block that isn't in the main chain\n", __func__, pfrom->GetId());
+                            }
                         }
+                        blockHaveData = (mi->second->nStatus & BLOCK_HAVE_DATA);
                     }
                 }
+
                 // Pruned nodes may have deleted the block, so check whether
                 // it's available before trying to send.
-                if (send && (mi->second->nStatus & BLOCK_HAVE_DATA))
+                if (send && blockHaveData)
                 {
                     LogPrint("getdata", "%s: is send\n", __func__);
 
                     // Send block from disk
                     CBlock block;
+                    bool found = true;
                     if (!ReadBlockFromDisk(block, (*mi).second, consensusParams, 1))
                     {
-                        assert(!"cannot load block from disk");
+                        LogPrintf("%s: cannot load block (%s) from disk\n", __func__, (*mi).second->GetBlockHash().GetHex().c_str());
+                        found = false;
                     }
                     else
                     {
@@ -8546,15 +9012,23 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                         }
                     }
                     // Trigger the peer node to send a getblocks request for the next batch of inventory
-                    if (inv.hash == pfrom->hashContinue)
+                    if (!found)
                     {
-                        // Bypass PushInventory, this must send even if redundant,
-                        // and we want it right after the last block so they don't
-                        // wait for other stuff first.
-                        vector<CInv> vInv;
-                        vInv.push_back(CInv(MSG_BLOCK, chainActive.Tip()->GetBlockHash()));
-                        pfrom->PushMessage("inv", vInv);
-                        pfrom->hashContinue.SetNull();
+                        vNotFound.push_back(inv);
+                    }
+                    else if (inv.hash == pfrom->hashContinue)
+                    {
+                        uint256 tipHash = chainActive.LastTip() ? chainActive.LastTip()->GetBlockHash() : uint256();
+                        if (!tipHash.IsNull())
+                        {
+                            // Bypass PushInventory, this must send even if redundant,
+                            // and we want it right after the last block so they don't
+                            // wait for other stuff first.
+                            vector<CInv> vInv;
+                            vInv.push_back(CInv(MSG_BLOCK, tipHash));
+                            pfrom->PushMessage("inv", vInv);
+                            pfrom->hashContinue.SetNull();
+                        }
                     }
                 }
             }
@@ -8565,6 +9039,18 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
 
                 if (inv.type == MSG_TX)
                 {
+                    if (ClassifyTxRequest(pfrom, inv.hash) == TxServeClass::UNANNOUNCED)
+                    {
+                        pfrom->nGetDataUnannounced++;
+                        if ((pfrom->nGetDataUnannounced % 100) == 0)
+                        {
+                            LOCK(cs_main);
+                            Misbehaving(pfrom->GetId(), 10);
+                        }
+                        vNotFound.push_back(inv);
+                        continue;   // (structure: fall through to the notfound path)
+                    }
+
                     // Check the mempool to see if a transaction is expiring soon.  If so, do not send to peer.
                     // Note that a transaction enters the mempool first, before the serialized form is cached
                     // in mapRelay after a successful relay.
@@ -8579,19 +9065,26 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                     if (!isExpiringSoon) {
                         // Send stream from relay memory
                         MapRelay::iterator mi;
-                        LOCK(cs_mapRelay);
+                        std::shared_ptr<const CTransaction> relayTx;
                         {
+                            LOCK(cs_mapRelay);
                             mi = mapRelay.find(inv.hash);
                             if (mi != mapRelay.end()) {
-                                pfrom->PushMessage(inv.GetCommand(), *(*mi).second);
-                                pushed = true;
+                                relayTx = mi->second;
                             }
+                        }
+                        if (relayTx)
+                        {
+                            pfrom->PushMessage(inv.GetCommand(), *relayTx);
+                            pfrom->nBytesServedRelay += GetSerializeSize(*relayTx, SER_NETWORK, PROTOCOL_VERSION);
+                            pushed = true;
                         }
                         if (!pushed && inv.type == MSG_TX) {
                             if (isInMempool) {
                                 CDataStream ss(SER_NETWORK, PROTOCOL_VERSION);
                                 ss.reserve(1000);
                                 ss << *txinfo.tx;
+                                pfrom->nBytesServedRelay += ss.size();
                                 pfrom->PushMessage("tx", ss);
                                 pushed = true;
                             }
@@ -8855,6 +9348,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         }
 
         pfrom->fSuccessfullyConnected = true;
+        if (!pfrom->fInbound)
+            ClearNonTLSOutbound(pfrom->addr);
 
         string remoteAddr;
         if (fLogIPs)
@@ -8902,7 +9397,6 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         std::string strMsg;
         unsigned char ccode;
         string strReason;
-        bool isRejectNewTx = false;
         uint256 hash;
         try {
             vRecv >> LIMITED_STRING(strMsg, CMessageHeader::COMMAND_SIZE) >> ccode >> LIMITED_STRING(strReason, MAX_REJECT_MESSAGE_LENGTH);
@@ -8912,7 +9406,6 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
             if (strMsg == "block" || strMsg == "tx")
             {
-                isRejectNewTx = strMsg == "tx";
                 vRecv >> hash;
                 ss << ": hash " << hash.ToString();
             }
@@ -8923,55 +9416,8 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             pfrom->fDisconnect = true;
             return false;
         }
-        std::string sanitizedReason = SanitizeString(strReason);
-        int misbehavingLevel = (sanitizedReason == "txoverwinternotactive" || sanitizedReason == "txoverwinterexpired") ? 0 : 1;
-        if (isRejectNewTx && sanitizedReason == "badtxnsinputsspent")
-        {
-            CNodeStateStats statestats;
-            bool fStateStats = GetNodeStateStats(pfrom->id, statestats);
-            if (statestats.nCommonHeight < chainActive.Height())
-            {
-                misbehavingLevel = 0;
-            }
-            else
-            {
-                CTransaction mTx;
-                LOCK(mempool.cs);
-                if (mempool.lookup(hash, mTx))
-                {
-                    CObjectFinalization of;
-                    // if it is an import or export, don't report to reduce network traffic. that will happen.
-                    for (auto &oneOut : mTx.vout)
-                    {
-                        COptCCParams chkP;
-                        if (CCrossChainExport(oneOut.scriptPubKey).IsValid() ||
-                            CCrossChainImport(oneOut.scriptPubKey).IsValid() ||
-                            CPBaaSNotarization(oneOut.scriptPubKey).IsValid() ||
-                            (oneOut.scriptPubKey.IsPayToCryptoCondition(chkP) &&
-                            chkP.IsValid() &&
-                            chkP.vData.size() &&
-                            chkP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
-                            (of = CObjectFinalization(chkP.vData[0])).IsValid() &&
-                            of.IsConfirmed()))
-                        {
-                            misbehavingLevel = 0;
-                            break;
-                        }
-                    }
-                }
-                if (LogAcceptCategory("showinputnotfoundtxes"))
-                {
-                    printf("reject - inputs spent\n");
-                    LogPrintf("reject - inputs spent\n");
-                    UniValue jsonTx(UniValue::VOBJ);
-                    TxToUniv(mTx, uint256(), jsonTx);
-                    printf("\n%s\n", jsonTx.write(1,2).c_str());
-                    LogPrintf("\n%s\n", jsonTx.write(1,2).c_str());
-                }
-            }
-        }
-        LOCK(cs_main);
-        Misbehaving(pfrom->GetId(), misbehavingLevel);
+        // a reject means the peer disagrees (conflict, policy, fork); it is not evidence of misbehaviour.
+        // blocks of ours that peers reject are already scored on the block path.
         return false;
     }
 
@@ -9512,34 +9958,36 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             */
 
             CValidationState state;
-            if (pindexLast != NULL && header.hashPrevBlock != pindexLast->GetBlockHash()) {
-
-                /*
-                if (lastIndex != mapBlockIndex.end())
-                {
-                    CBlockIndex *pidx = lastIndex->second;
-                    if (pidx)
-                    {
-                        printf("lastIndex->GetBlockHash(): %s, header.hashPrevBlock: %s\n", pidx->GetBlockHash().GetHex().c_str(), header.hashPrevBlock.GetHex().c_str());
-                    }
-                }
-                else
-                {
-                    printf("header.hashPrevBlock: %s\n", header.hashPrevBlock.GetHex().c_str());
-                }
-
-                if (thisIndex != mapBlockIndex.end())
-                {
-                    CBlockIndex *pidx = thisIndex->second;
-                    if (pidx)
-                    {
-                        printf("thisIndex->GetBlockHash(): %s, thisIndex->GetBlockHeader().GetHash(): %s\n", pidx->GetBlockHash().GetHex().c_str(), pidx->GetBlockHeader().GetHash().GetHex().c_str());
-                    }
-                }
-                */
-
+            if (pindexLast != NULL && header.hashPrevBlock != pindexLast->GetBlockHash())
+            {
                 Misbehaving(pfrom->GetId(), 20);
                 return error("non-continuous headers sequence");
+            }
+
+            // a PoS-format header has no work behind it, and the stake proof it carries can be copied from a real block into any
+            // sibling, so only its body tells a forgery from the real block. The first one under a frontier
+            // parent is free, so an honest block's header is never refused for someone else's forgeries. A second one under a
+            // parent, or one under a parent far behind the best header, is an extra: charged to the sending peer's budget, and
+            // the historical kind to a global cap as well, where no honest header can appear. A later body releases the charge.
+            uint256 headerHash = header.GetHash();
+            bool newPosHeader = header.IsVerusPOSBlock() && !mapBlockIndex.count(headerHash);
+            bool isExtra = false, isHistorical = false;
+            if (newPosHeader)
+            {
+                auto parentIt = mapBlockIndex.find(header.hashPrevBlock);
+                if (parentIt != mapBlockIndex.end() && parentIt->second)
+                {
+                    isHistorical = pindexBestHeader && parentIt->second->GetHeight() + DATALESS_POS_FRONTIER_DEPTH < pindexBestHeader->GetHeight();
+                    isExtra = isHistorical || parentIt->second->nDatalessPosChildren > 0;
+                }
+                CNodeState *nodestate = State(pfrom->GetId());
+                if (isExtra &&
+                    ((nodestate && nodestate->nDatalessPosExtras >= MAX_DATALESS_POS_EXTRAS_PER_PEER) ||
+                     (isHistorical && nDatalessPosHistoricalExtras >= MAX_DATALESS_POS_HISTORICAL_EXTRAS)))
+                {
+                    Misbehaving(pfrom->GetId(), 10);
+                    return error("too many data-less PoS headers outstanding from peer");
+                }
             }
             int32_t futureblock;
             if (!AcceptBlockHeader(&futureblock, header, state, chainparams, &pindexLast)) {
@@ -9548,6 +9996,26 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 {
                     Misbehaving(pfrom->GetId(), nDoS);
                     return error("invalid header received");
+                }
+            }
+            else if (newPosHeader && pindexLast && pindexLast->pprev && !(pindexLast->nStatus & BLOCK_HAVE_DATA))
+            {
+                pindexLast->statusFlags |= CBlockIndex::POS_DATALESS_COUNTED;
+                if (pindexLast->pprev->nDatalessPosChildren < std::numeric_limits<uint16_t>::max())
+                {
+                    pindexLast->pprev->nDatalessPosChildren++;
+                }
+                if (isExtra)
+                {
+                    mapDatalessPosExtras[headerHash] = isHistorical ? -1 : pfrom->GetId();
+                    if (isHistorical)
+                    {
+                        nDatalessPosHistoricalExtras++;
+                    }
+                    else if (CNodeState *nodestate = State(pfrom->GetId()))
+                    {
+                        nodestate->nDatalessPosExtras++;
+                    }
                 }
             }
         }
@@ -9625,9 +10093,17 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
     else if (strCommand == "mempool")
     {
-        int currentHeight = GetHeight();
+        // if we open a paid lane, we may want to check the ID of the requestor
+        if ((GetTime() - pfrom->nLastMempoolReq) < MEMPOOL_REQUEST_INTERVAL)
+        {
+            return true;
+        }
 
         LOCK2(cs_main, pfrom->cs_filter);
+
+        pfrom->nLastMempoolReq = GetTime();
+
+        int currentHeight = GetHeight();
 
         std::vector<uint256> vtxid;
         mempool.queryHashes(vtxid);
@@ -9645,6 +10121,7 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 if (!pfrom->pfilter->IsRelevantAndUpdate(tx)) continue;
             }
             vInv.push_back(inv);
+            pfrom->AddKnownTxId(hash);
             if (vInv.size() == MAX_INV_SZ) {
                 pfrom->PushMessage("inv", vInv);
                 vInv.clear();
@@ -10234,7 +10711,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                         }
 
                         // get the transaction at the current level as the tx we are currently evaluating
-                        CTransaction curTx = std::get<3>(dependencyStack.back());
+                        const CTransaction &curTx = std::get<3>(dependencyStack.back());
 
                         // increment the current horizontal position, possibly from -1 to 0 or to the next input
                         // then see if we have gone past the number of inputs
@@ -10288,16 +10765,17 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
 
                     for (auto &oneTx : toRelayThisRound)
                     {
-                        vInv.push_back(CInv(MSG_TX, oneTx.first));
-                        nRelayedTransactions++;
-                        CTransaction txToSend = oneTx.second;
-
                         if (nRelayedTransactions >= INVENTORY_BROADCAST_MAX)
                         {
                             break;
                         }
 
+                        vInv.push_back(CInv(MSG_TX, oneTx.first));
+                        nRelayedTransactions++;
+
                         {
+                            LOCK(cs_mapRelay);
+
                             // Expire old relay messages
                             while (!vRelayExpiration.empty() && vRelayExpiration.front().first < nNow)
                             {
@@ -10305,7 +10783,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                                 vRelayExpiration.pop_front();
                             }
 
-                            auto ret = mapRelay.insert(std::make_pair(oneTx.first, std::make_shared<CTransaction>(txToSend)));
+                            auto ret = mapRelay.insert(std::make_pair(oneTx.first, std::make_shared<CTransaction>(oneTx.second)));
                             if (ret.second) {
                                 vRelayExpiration.push_back(std::make_pair(nNow + 15 * 60 * 1000000, ret.first));
                             }
@@ -10314,7 +10792,7 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                             pto->PushMessage("inv", vInv);
                             vInv.clear();
                         }
-                        pto->AddKnownTxId(hash);
+                        pto->AddKnownTxId(oneTx.first);
                     }
                 }
             }

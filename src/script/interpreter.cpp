@@ -1349,7 +1349,8 @@ uint256 SignatureHash(
     return ss.GetHash();
 }
 
-TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> *pIdMap) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(NULL)
+TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> *pIdMap) :
+    txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(NULL), nSpendHeight(INT32_MAX)
 {
     if (pIdMap)
     {
@@ -1362,7 +1363,8 @@ TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txT
     }
 }
 
-TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, const std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> *pIdMap) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(&txdataIn)
+TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, const std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> *pIdMap) :
+    txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(&txdataIn), nSpendHeight(INT32_MAX)
 {
     if (pIdMap)
     {
@@ -1434,7 +1436,8 @@ std::map<uint160, pair<int, std::vector<std::vector<unsigned char>>>> BaseSignat
     return idAddresses;
 }
 
-TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const CScript *pScriptPubKeyIn, const CKeyStore *pKeyStore, uint32_t spendHeight) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(NULL), idMapSet(false)
+TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const CScript *pScriptPubKeyIn, const CKeyStore *pKeyStore, uint32_t spendHeight) :
+    txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(NULL), idMapSet(false), nSpendHeight(spendHeight)
 {
     if (pScriptPubKeyIn && pKeyStore)
     {
@@ -1442,7 +1445,8 @@ TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txT
     }
 }
 
-TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, const CScript *pScriptPubKeyIn, const CKeyStore *pKeyStore, uint32_t spendHeight) : txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(&txdataIn), idMapSet(false)
+TransactionSignatureChecker::TransactionSignatureChecker(const CTransaction* txToIn, unsigned int nInIn, const CAmount& amountIn, const PrecomputedTransactionData& txdataIn, const CScript *pScriptPubKeyIn, const CKeyStore *pKeyStore, uint32_t spendHeight) :
+    txTo(txToIn), nIn(nInIn), amount(amountIn), txdata(&txdataIn), idMapSet(false), nSpendHeight(spendHeight)
 {
     if (pScriptPubKeyIn && pKeyStore)
     {
@@ -1515,6 +1519,7 @@ int TransactionSignatureChecker::CheckCryptoCondition(
         COptCCParams master = COptCCParams(p.vData.back());
         bool ccValid = master.IsValid();
         std::vector<CC*> ccs;
+        std::set<uint160> excludedSigners;
 
         // if we do not have access to the blockchain and cannot convert IDs, we cannot fully validate transactions
         // they are fully validated by miners, stakers, and native wallets.
@@ -1538,8 +1543,20 @@ int TransactionSignatureChecker::CheckCryptoCondition(
             std::vector<CC*> vCC;
             if (ccValid)
             {
+                int signersLeft = 0;
                 for (auto &dest : oneP.vKeys)
                 {
+                    signersLeft += IsExcludedSigner(oneP.evalCode, dest) ? 0 : 1;
+                }
+                bool excludeSigners = signersLeft < (int)oneP.vKeys.size() && signersLeft >= (oneP.m ? oneP.m : 1);
+                for (auto &dest : oneP.vKeys)
+                {
+                    if (excludeSigners && IsExcludedSigner(oneP.evalCode, dest))
+                    {
+                        excludedSigners.insert(GetDestinationID(dest));
+                        continue;
+                    }
+
                     uint160 destId = GetDestinationID(dest);
                     if (dest.which() == COptCCParams::ADDRTYPE_ID)
                     {
@@ -1704,7 +1721,8 @@ int TransactionSignatureChecker::CheckCryptoCondition(
                 nHashType = signatures.sigHashType;
                 for (auto &sig : signatures.signatures)
                 {
-                    if (sig.second.sigType != sig.second.SIGTYPE_SECP256K1 || sig.second.signature.size() != 64 || !cc_ApplySecp256k1Signature(outputCC, sig.second.pubKeyData.data(), sig.first.begin(), sig.second.signature.data()))
+                    if ((sig.second.sigType != sig.second.SIGTYPE_SECP256K1 || sig.second.signature.size() != 64 || !cc_ApplySecp256k1Signature(outputCC, sig.second.pubKeyData.data(), sig.first.begin(), sig.second.signature.data())) &&
+                        !excludedSigners.count(sig.first))
                     {
                         success = false;
                     }

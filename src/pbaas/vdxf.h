@@ -960,7 +960,9 @@ public:
         FLAG_MIME_TYPE_PRESENT = 0x40,
         FLAG_VDXF_KEY_PRESENT = 0x80,
         FLAG_MASK = (FLAG_ENCRYPTED_DATA + FLAG_SALT_PRESENT + FLAG_ENCRYPTION_PUBLIC_KEY_PRESENT + FLAG_INCOMING_VIEWING_KEY_PRESENT +
-                     FLAG_SYMMETRIC_ENCRYPTION_KEY_PRESENT + FLAG_LABEL_PRESENT + FLAG_MIME_TYPE_PRESENT + FLAG_VDXF_KEY_PRESENT)
+                     FLAG_SYMMETRIC_ENCRYPTION_KEY_PRESENT + FLAG_LABEL_PRESENT + FLAG_MIME_TYPE_PRESENT + FLAG_VDXF_KEY_PRESENT),
+
+        MAX_DATA_DESCRIPTOR_DEPTH = 32
     };
 
     uint32_t version;
@@ -1283,7 +1285,7 @@ public:
     std::vector<uint256> boundHashes;
     std::vector<unsigned char> signatureAsVch; // binary encoded signature
 
-    CSignatureData(uint32_t Version=CVDXF_Data::VERSION_INVALID) : version(Version) {}
+    CSignatureData(uint32_t Version=CVDXF_Data::VERSION_INVALID) : version(Version), hashType(CVDXF::EHashTypes::HASH_INVALID), sigType(TYPE_VERUSID_DEFAULT) {}
 
     CSignatureData(const UniValue &uni);
 
@@ -1306,7 +1308,12 @@ public:
     inline void SerializationOp(Stream& s, Operation ser_action) {
         READWRITE(VARINT(version));
         READWRITE(systemID);
-        READWRITE(VARINT((int32_t)hashType));
+        int32_t nHashType = (int32_t)hashType;
+        READWRITE(VARINT(nHashType));
+        if (ser_action.ForRead())
+        {
+            hashType = (CVDXF::EHashTypes)nHashType;
+        }
         READWRITE(signatureHash);
         READWRITE(identityID);
         READWRITE(VARINT(sigType));
@@ -1465,8 +1472,15 @@ public:
     template <typename Stream, typename Operation>
     inline void SerializationOp(Stream& s, Operation ser_action) {
         READWRITE(VARINT(version));
-        READWRITE(VARINT((int32_t)objectHashType));
-        READWRITE(VARINT((int32_t)mmrHashType));
+        int32_t objectHashTypeInt = (int32_t)objectHashType;
+        int32_t mmrHashTypeInt = (int32_t)mmrHashType;
+        READWRITE(VARINT(objectHashTypeInt));
+        READWRITE(VARINT(mmrHashTypeInt));
+        if (ser_action.ForRead())
+        {
+            objectHashType = (CVDXF::EHashTypes)objectHashTypeInt;
+            mmrHashType = (CVDXF::EHashTypes)mmrHashTypeInt;
+        }
         READWRITE(mmrRoot);
         READWRITE(mmrHashes);
         READWRITE(dataDescriptors);
@@ -1655,7 +1669,7 @@ public:
     // For a plain login (username and password):
     // - An average length email is around 30 characters
     // - A 15 word password from the eff long wordlist is around 120 characters
-    // - The brackets, quotes and commas needed for the string are 7 characters. 
+    // - The brackets, quotes and commas needed for the string are 7 characters.
     // The total of 157 characters fits easily into 512 characters and has space
     // for larger fields that future credential types may have.
     static const size_t MAX_JSON_STRING_LENGTH = 512;
@@ -1702,11 +1716,17 @@ public:
         if (ser_action.ForRead()) {
             std::string credStr;
             READWRITE(LIMITED_STRING(credStr, MAX_JSON_STRING_LENGTH));
-            credential.read(credStr);
+            if (!credential.read(credStr))
+            {
+                credential.clear();
+            }
 
             std::string scopesStr;
             READWRITE(LIMITED_STRING(scopesStr, MAX_JSON_STRING_LENGTH));
-            scopes.read(scopesStr);
+            if (!scopes.read(scopesStr))
+            {
+                scopes.clear();
+            }
         } else {
             std::string credStr = credential.write();
             READWRITE(LIMITED_STRING(credStr, MAX_JSON_STRING_LENGTH));
@@ -1744,6 +1764,8 @@ public:
 std::string TrimLeading(const std::string &Name, unsigned char ch);
 std::string TrimTrailing(const std::string &Name, unsigned char ch);
 std::string TrimSpaces(const std::string &Name, bool removeDuals=false, const std::string &invalidChars="\\/:*?\"<>|");
+bool HasOnlyUnicodeScalarValues(const std::string &name);
+bool IsValidUTF8String(const std::string &name);
 
 // this deserializes a vector into either a VDXF data object or a VDXF structured
 // object, which may contain one or more VDXF data objects.

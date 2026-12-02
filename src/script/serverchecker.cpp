@@ -7,6 +7,7 @@
 #include "serverchecker.h"
 #include "script/cc.h"
 #include "cc/eval.h"
+#include "cc/CCinclude.h"
 
 #include "pubkey.h"
 #include "random.h"
@@ -28,7 +29,7 @@ static const uint32_t SC_PBAAS_NOTARIZATION_ORDER_HEIGHT = 3227685;
 static const uint32_t SC_PBAAS_NOTARIZATION_ORDER_VARRR_HEIGHT = 238210;
 static const uint32_t SC_PBAAS_NOTARIZATION_ORDER_VDEX_HEIGHT = 68730;
 
-static uint160 _vARRRChainID() 
+static uint160 _vARRRChainID()
 {
     static uint160 vARRRID = GetDestinationID(DecodeDestination("vARRR@"));
     return vARRRID;
@@ -119,6 +120,9 @@ std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> Serve
 
     uint32_t checkHeight = chainActive.Height() < spendHeight ? chainActive.Height() : spendHeight - 1;
     bool enforceIDStakeHeightLimit = isPBaaS;
+    // once active, the stake age applies to every ID, locked or not, matching the cross-chain
+    // header proof rule, which can only prove an ID at least VERUS_MIN_STAKEAGE blocks older than the stake
+    bool enforceIDStakeAgeAllIDs = isPBaaS && IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(spendHeight));
 
     if (scriptPubKeyIn.IsPayToCryptoCondition(p) && p.IsValid() && p.n >= 1 && p.vKeys.size() >= p.n && p.version >= p.VERSION_V3 && p.vData.size())
     {
@@ -168,7 +172,7 @@ std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> Serve
                         if (id.IsValidUnrevoked() &&
                             ((isStake && (!enforceIDStakeHeightLimit || (idHeight && (spendHeight - idHeight) >= VERUS_MIN_STAKEAGE))) ||
                              sourceIsSelf ||
-                             !id.IsLocked(spendHeight)))
+                             (!id.IsLocked(spendHeight) && !(isStake && enforceIDStakeAgeAllIDs))))
                         {
                             std::vector<std::vector<unsigned char>> idAddrBytes;
                             for (auto &oneAddr : id.primaryAddresses)
@@ -179,8 +183,10 @@ std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> Serve
                         }
                         else
                         {
-                            uint32_t idHeightDef;
-                            if (!id.IsValid() && (id = CIdentity::LookupFirstIdentity(destId, &idHeightDef)).IsValid())
+                            uint32_t idHeightDef = 0;
+                            if (!id.IsValid() &&
+                                (id = CIdentity::LookupFirstIdentity(destId, &idHeightDef)).IsValid() &&
+                                idHeightDef && idHeightDef <= spendHeight)
                             {
                                 LogPrintf("%s: ERROR - ACTION REQUIRED: Corrupt Index, should not move forward as a node. Please bootstrap, sync from scratch, or reindex to continue\n", __func__);
                                 printf("%s: ERROR - ACTION REQUIRED: Corrupt Index, should not move forward as a node. Please bootstrap, sync from scratch, or reindex to continue\n", __func__);
@@ -207,6 +213,30 @@ std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> Serve
         }
     }
     return idAddresses;
+}
+
+bool ServerTransactionSignatureChecker::IsExcludedSigner(uint8_t evalCode, const CTxDestination &dest) const
+{
+    if (!excludePublishedSigners ||
+        (evalCode != EVAL_NONE && evalCode != EVAL_RESERVE_OUTPUT) ||
+        (dest.which() != COptCCParams::ADDRTYPE_PK && dest.which() != COptCCParams::ADDRTYPE_PKH))
+    {
+        return false;
+    }
+    static const std::set<uint160> publishedKeys = []() {
+        std::set<uint160> keys;
+        for (int e = 1; e < 256; e++)
+        {
+            CCcontract_info C = {};
+            CCinit(&C, e);
+            if (C.CChexstr[0])
+            {
+                keys.insert(CPubKey(ParseHex(C.CChexstr)).GetID());
+            }
+        }
+        return keys;
+    }();
+    return publishedKeys.count(GetDestinationID(dest));
 }
 
 bool ServerTransactionSignatureChecker::VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& pubkey, const uint256& sighash) const

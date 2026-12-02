@@ -259,34 +259,69 @@ CTxDestination GetCompatibleAuxDestination(const CTransferDestination &transferD
     return CTxDestination();
 }
 
+bool HasCompatibleDestination(const CTransferDestination &transferDest, CCurrencyDefinition::EProofProtocol addressProtocol)
+{
+    for (int i = -1; i < transferDest.AuxDestCount(); i++)
+    {
+        switch (i == -1 ? transferDest.TypeNoFlags() : transferDest.GetAuxDest(i).TypeNoFlags())
+        {
+            case CTransferDestination::DEST_PKH:
+            case CTransferDestination::DEST_PK:
+            case CTransferDestination::DEST_SH:
+            case CTransferDestination::DEST_ID:
+            case CTransferDestination::DEST_FULLID:
+                if (addressProtocol != CCurrencyDefinition::PROOF_ETHNOTARIZATION) return true;
+                break;
+            case CTransferDestination::DEST_ETH:
+                if (addressProtocol == CCurrencyDefinition::PROOF_ETHNOTARIZATION) return true;
+                break;
+        }
+    }
+    return false;
+}
+
 CTxDestination TransferDestinationToDestination(const CTransferDestination &transferDest, CCurrencyDefinition::EProofProtocol addressProtocol)
 {
     CTxDestination retDest;
     switch (transferDest.TypeNoFlags())
     {
         case CTransferDestination::DEST_PKH:
-            retDest = CKeyID(uint160(transferDest.destination));
+            retDest = transferDest.destination.size() != 20 ? CTxDestination() : CKeyID(uint160(transferDest.destination));
             break;
 
         case CTransferDestination::DEST_PK:
             {
                 CPubKey pk;
-                pk.Set(transferDest.destination.begin(), transferDest.destination.end());
-                retDest = pk;
+                if (transferDest.destination.size() == CPubKey::COMPRESSED_PUBLIC_KEY_SIZE)
+                {
+                    pk.Set(transferDest.destination.begin(), transferDest.destination.end());
+                    if (pk.IsValid())
+                    {
+                        retDest = pk;
+                    }
+                }
             }
             break;
 
         case CTransferDestination::DEST_SH:
-            retDest = CScriptID(uint160(transferDest.destination));
+            retDest = transferDest.destination.size() != 20 ? CTxDestination() : CScriptID(uint160(transferDest.destination));
             break;
 
         case CTransferDestination::DEST_ID:
-            retDest = CIdentityID(uint160(transferDest.destination));
+            retDest = transferDest.destination.size() != 20 ? CTxDestination() : CIdentityID(uint160(transferDest.destination));
             break;
 
         case CTransferDestination::DEST_FULLID:
-            retDest = CIdentityID(CIdentity(transferDest.destination).GetID());
+        {
+            CIdentity _curIdentity;
+            bool success = false;
+            ::FromVector(transferDest.destination, _curIdentity, &success);
+            if (success && _curIdentity.IsValid())
+            {
+                retDest = _curIdentity.GetID();
+            }
             break;
+        }
 
         case CTransferDestination::DEST_REGISTERCURRENCY:
         {
@@ -303,7 +338,6 @@ CTxDestination TransferDestinationToDestination(const CTransferDestination &tran
                     case CTransferDestination::DEST_ID:
                     case CTransferDestination::DEST_PK:
                     case CTransferDestination::DEST_PKH:
-                    case CTransferDestination::DEST_SH:
                         return TransferDestinationToDestination(auxDest);
                 }
             }
@@ -325,7 +359,7 @@ CTxDestination TransferDestinationToDestination(const CTransferDestination &tran
         }
 
         case CTransferDestination::DEST_QUANTUM:
-            retDest = CQuantumID(uint160(transferDest.destination));
+            retDest = transferDest.destination.size() != 20 ? CTxDestination() : CQuantumID(uint160(transferDest.destination));
             break;
 
         case CTransferDestination::DEST_NESTEDTRANSFER:
@@ -388,7 +422,7 @@ CCurrencyDefinition TransferDestinationToCurrency(const CTransferDestination &de
     {
         case CTransferDestination::DEST_REGISTERCURRENCY:
         {
-            ::FromVector(dest.destination, retCurrency);
+            retCurrency = CCurrencyDefinition(dest.destination);
             break;
         }
     }
@@ -835,16 +869,22 @@ CCurrencyValueMap CScript::ReserveOutValue(COptCCParams &p, bool spendableOnly) 
             case EVAL_RESERVE_DEPOSIT:
             {
                 CReserveDeposit rd(p.vData[0]);
-                retVal = rd.reserveValues;
-                retVal.valueMap.erase(ASSETCHAINS_CHAINID);
+                if (rd.IsValid())
+                {
+                    retVal = rd.reserveValues;
+                    retVal.valueMap.erase(ASSETCHAINS_CHAINID);
+                }
                 break;
             }
 
             case EVAL_RESERVE_TRANSFER:
             {
                 CReserveTransfer rt(p.vData[0]);
-                retVal = rt.TotalCurrencyOut();
-                retVal.valueMap.erase(ASSETCHAINS_CHAINID);
+                if (rt.IsValid())
+                {
+                    retVal = rt.TotalCurrencyOut();
+                    retVal.valueMap.erase(ASSETCHAINS_CHAINID);
+                }
                 break;
             }
 
@@ -947,20 +987,23 @@ bool CScript::IsCheckLockTimeVerify(int64_t *unlockTime) const
     std::vector<unsigned char> unlockTimeParam = std::vector<unsigned char>();
     CScript::const_iterator it = this->begin();
 
-    if (this->GetOp2(it, op, &unlockTimeParam))
+    if (this->GetOp2(it, op, &unlockTimeParam) &&
+        op >= 1 && op <= 5 &&                                   // direct push, 1..5 bytes (CLTV reads a 5-byte max CScriptNum)
+        unlockTimeParam.size() == (size_t)op &&
+        this->size() > unlockTimeParam.size() + 2 &&
+        (*this)[unlockTimeParam.size() + 1] == OP_CHECKLOCKTIMEVERIFY &&
+        (*this)[unlockTimeParam.size() + 2] == OP_DROP)
     {
-        if (unlockTimeParam.size() >= 0 && unlockTimeParam.size() < 6 &&
-            this->size() > (unlockTimeParam.size() + 1) &&
-            (*this)[unlockTimeParam.size() + 1] == OP_CHECKLOCKTIMEVERIFY)
+        if (unlockTime)
         {
-            int i = unlockTimeParam.size() - 1;
-            for (*unlockTime = 0; i >= 0; i--)
+            *unlockTime = 0;
+            for (int i = unlockTimeParam.size() - 1; i >= 0; i--)
             {
                 *unlockTime <<= 8;
-                *unlockTime |= *((unsigned char *)unlockTimeParam.data() + i);
+                *unlockTime |= unlockTimeParam[i];
             }
-            return true;
         }
+        return true;
     }
     return false;
 }
@@ -1614,6 +1657,7 @@ bool COptCCParams::IsValid(bool strict, uint32_t nHeight) const
     uint32_t solutionVer = CConstVerusSolutionVector::GetVersionByHeight(nHeight);
     bool isPBaaS = solutionVer >= CActivationHeight::ACTIVATE_PBAAS;
     bool isVault = solutionVer >= CActivationHeight::ACTIVATE_VERUSVAULT;
+    bool isPBaaSHarden2 = solutionVer >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
 
     bool versionInRange = (!isPBaaS && (version == VERSION_V1 || version == VERSION_V2 || version == VERSION_V3)) || (isPBaaS && version == VERSION_V3);
     if (!((isPBaaS || isVault) && strict) ||
@@ -1624,7 +1668,8 @@ bool COptCCParams::IsValid(bool strict, uint32_t nHeight) const
     else
     {
         if (m > n ||
-            n != vKeys.size())
+            n != vKeys.size() ||
+            (isPBaaSHarden2 && !vKeys.size()))
         {
             return false;
         }
@@ -1784,7 +1829,7 @@ bool COptCCParams::IsValid(bool strict, uint32_t nHeight) const
     return false;
 }
 
-bool COptCCParams::IsEvalPKOut() const
+bool COptCCParams::IsEvalPKOut(bool exclusiveOnly) const
 {
     if (evalCode > EVAL_LAST)
     {
@@ -1801,7 +1846,10 @@ bool COptCCParams::IsEvalPKOut() const
         vData.size() == 2 &&
         (master = COptCCParams(vData.back())).IsValid() &&
         master.evalCode == EVAL_NONE &&
-        master.m == 1)
+        master.m == 1 &&
+        (!exclusiveOnly ||
+         (vKeys.size() == 1 &&
+          m == 1)))
     {
         for (auto &oneKey : vKeys)
         {

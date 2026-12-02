@@ -1,17 +1,17 @@
 /*
  * This uses veriations of the clhash algorithm for Verus Coin, licensed
  * with the Apache-2.0 open source license.
- * 
+ *
  * Copyright (c) 2018 Michael Toutonghi
  * Distributed under the Apache 2.0 software license, available in the original form for clhash
  * here: https://github.com/lemire/clhash/commit/934da700a2a54d8202929a826e2763831bd43cf7#diff-9879d6db96fd29134fc802214163b95a
- * 
+ *
  * Original CLHash code and any portions herein, (C) 2017, 2018 Daniel Lemire and Owen Kaser
  * Faster 64-bit universal hashing
  * using carry-less multiplications, Journal of Cryptographic Engineering (to appear)
  *
  * Best used on recent x64 processors (Haswell or better).
- * 
+ *
  * This implements an intermediate step in the last part of a Verus block hash. The intent of this step
  * is to more effectively equalize FPGAs over GPUs and CPUs.
  *
@@ -169,8 +169,8 @@ bool mine_verus_v2(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHas
     const __m128i shuf2 = _mm_setr_epi8(1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0);
     unsigned char ch = curBuf[0];
 
-	// loop the requested number of times or until canceled. determine if we 
-	// found a winner, and send all winners found as solutions. count only one hash. 
+	// loop the requested number of times or until canceled. determine if we
+	// found a winner, and send all winners found as solutions. count only one hash.
 	// hashrate is determined by multiplying hash by VERUSHASHES_PER_SOLVE, with VerusHash, only
 	// hashrate and sharerate are valid, solutionrate will equal sharerate
     uint64_t i, end = start + *count;
@@ -207,7 +207,7 @@ bool mine_verus_v2(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHas
         std::vector<unsigned char> solution = bh.nSolution;
 		int extraSpace = (solution.size() % 32) + 15;
 		assert(solution.size() > 32);
-		*((int64_t *)&(solution.data()[solution.size() - extraSpace])) = i;
+        memcpy(&solution[solution.size() - extraSpace], &i, sizeof(i));
         bh.nSolution = solution;
         finalHash = curHash;
         *count = (i - start) + 1;
@@ -215,6 +215,10 @@ bool mine_verus_v2(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHas
 	}
 	return false;
 }
+
+// the masks every shipped binary computes for (0x10000000 << rounds) as a 32-bit int sign-extended to 64 bits,
+// written out so a compiler change cannot alter v2.0 hashes; rounds is selector >> 61, 0-7
+static const uint64_t roundSelectorMasks[8] = {0x10000000ULL, 0x20000000ULL, 0x40000000ULL, 0xffffffff80000000ULL, 0, 0, 0, 0};
 
 // verus intermediate hash extra
 __m128i __verusclmulwithoutreduction64alignedrepeat(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch)
@@ -238,7 +242,7 @@ __m128i __verusclmulwithoutreduction64alignedrepeat(__m128i *randomsource, const
         __m128i *prandex = randomsource + ((selector >> 32) & keyMask);
 
         *(pMoveScratch++) = prand;
-        *(pMoveScratch++) = prandex;        
+        *(pMoveScratch++) = prandex;
 
         // select random start and order of pbuf processing
         pbuf = buf + (selector & 3);
@@ -403,7 +407,7 @@ __m128i __verusclmulwithoutreduction64alignedrepeat(__m128i *randomsource, const
 
                 do
                 {
-                    if (selector & (0x10000000 << rounds))
+                    if (selector & roundSelectorMasks[rounds])
                     {
                         onekey = _mm_load_si128(rc++);
                         const __m128i temp2 = _mm_load_si128(rounds & 1 ? pbuf : buftmp);
@@ -474,7 +478,7 @@ __m128i __verusclmulwithoutreduction64alignedrepeat(__m128i *randomsource, const
     return acc;
 }
 
-// hashes 64 bytes only by doing a carryless multiplication and reduction of the repeated 64 byte sequence 16 times, 
+// hashes 64 bytes only by doing a carryless multiplication and reduction of the repeated 64 byte sequence 16 times,
 // returning a 64 bit hash value
 uint64_t verusclhash(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch) {
     __m128i  acc = __verusclmulwithoutreduction64alignedrepeat((__m128i *)random, (const __m128i *)buf, keyMask, pMoveScratch);
@@ -482,7 +486,7 @@ uint64_t verusclhash(void * random, const unsigned char buf[64], uint64_t keyMas
     return precompReduction64(acc);
 }
 
-// hashes 64 bytes only by doing a carryless multiplication and reduction of the repeated 64 byte sequence 16 times, 
+// hashes 64 bytes only by doing a carryless multiplication and reduction of the repeated 64 byte sequence 16 times,
 // returning a 64 bit hash value
 uint64_t verusclhash_sv2_1(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch) {
     __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_1((__m128i *)random, (const __m128i *)buf, keyMask, pMoveScratch);
@@ -492,6 +496,12 @@ uint64_t verusclhash_sv2_1(void * random, const unsigned char buf[64], uint64_t 
 
 uint64_t verusclhash_sv2_2(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch) {
     __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_2((__m128i *)random, (const __m128i *)buf, keyMask, pMoveScratch);
+    acc = _mm_xor_si128(acc, lazyLengthHash(1024, 64));
+    return precompReduction64(acc);
+}
+
+uint64_t verusclhash_sv2_3(void * random, const unsigned char buf[64], uint64_t keyMask, __m128i **pMoveScratch) {
+    __m128i acc = __verusclmulwithoutreduction64alignedrepeat_sv2_3((__m128i *)random, (const __m128i *)buf, keyMask, pMoveScratch);
     acc = _mm_xor_si128(acc, lazyLengthHash(1024, 64));
     return precompReduction64(acc);
 }
@@ -518,7 +528,7 @@ __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_1(__m128i *randomsource,
         __m128i *prandex = randomsource + ((selector >> 32) & keyMask);
 
         *(pMoveScratch++) = prand;
-        *(pMoveScratch++) = prandex;        
+        *(pMoveScratch++) = prandex;
 
         // select random start and order of pbuf processing
         pbuf = pbuf_copy + (selector & 3);
@@ -777,7 +787,7 @@ __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_1(__m128i *randomsource,
     return acc;
 }
 
-__m128i __verusclmulwithoutreduction64alignedrepeat_sv2_2(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch)
+static inline __m128i verusclhash_sv2_2_loop(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch, bool v2_3)
 {
     const __m128i pbuf_copy[4] = {_mm_xor_si128(buf[0], buf[2]), _mm_xor_si128(buf[1], buf[3]), buf[2], buf[3]};
     const __m128i *pbuf;
@@ -799,7 +809,7 @@ __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_2(__m128i *randomsource,
         __m128i *prandex = randomsource + ((selector >> 32) & keyMask);
 
         *(pMoveScratch++) = prand;
-        *(pMoveScratch++) = prandex;        
+        *(pMoveScratch++) = prandex;
 
         // select random start and order of pbuf processing
         pbuf = pbuf_copy + (selector & 3);
@@ -1050,14 +1060,46 @@ __m128i __verusclmulwithoutreduction64alignedrepeat_sv2_2(__m128i *randomsource,
                 _mm_store_si128(prand, tempa2);
 
                 acc = _mm_xor_si128(tempa3, acc);
-                const __m128i temp4 = _mm_load_si128(pbuf - (((selector & 1) << 1) - 1)); 
-                acc = _mm_xor_si128(temp4,acc);  
+                const __m128i temp4 = _mm_load_si128(pbuf - (((selector & 1) << 1) - 1));
+                acc = _mm_xor_si128(temp4,acc);
                 const __m128i tempb1 = _mm_mulhrs_epi16(acc, tempa3);
                 const __m128i tempb2 = _mm_xor_si128(tempb1, tempa3);
                 _mm_store_si128(prandex, tempb2);
                 break;
             }
         }
+
+        if (v2_3)
+        {
+            // every case passes through here, so acc always changes. all four buffer lanes (including the
+            // nonce lanes [2..3]) feed the two clmuls, with the two key blocks just written at prand and prandex as the round key
+            const uint64_t pi = selector & 3;
+            const __m128i p = _mm_load_si128(pbuf_copy + pi);
+            const __m128i q = _mm_load_si128(pbuf_copy + (pi ^ 1));
+            const __m128i px = _mm_load_si128(pbuf_copy + (pi ^ 2));
+            const __m128i qx = _mm_load_si128(pbuf_copy + (pi ^ 3));
+            const __m128i rcst = _mm_set_epi64x(-1, i + 1);
+
+            // with the two key blocks just written at prand and prandex as the round key
+            const __m128i addp = _mm_xor_si128(_mm_xor_si128(p, qx), _mm_xor_si128(_mm_load_si128(prand), _mm_load_si128(prandex)));
+            const __m128i clp = _mm_clmulepi64_si128(addp, addp, 0x10);
+            const __m128i p2 = _mm_xor_si128(_mm_xor_si128(p, clp), rcst);
+
+            const __m128i addq = _mm_xor_si128(_mm_xor_si128(q, px), p2);
+            const __m128i clq = _mm_clmulepi64_si128(addq, addq, 0x10);
+
+            acc = _mm_xor_si128(acc, _mm_xor_si128(_mm_xor_si128(clp, clq), rcst));
+        }
     }
     return acc;
+}
+
+__m128i __verusclmulwithoutreduction64alignedrepeat_sv2_2(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch)
+{
+    return verusclhash_sv2_2_loop(randomsource, buf, keyMask, pMoveScratch, false);
+}
+
+__m128i __verusclmulwithoutreduction64alignedrepeat_sv2_3(__m128i *randomsource, const __m128i buf[4], uint64_t keyMask, __m128i **pMoveScratch)
+{
+    return verusclhash_sv2_2_loop(randomsource, buf, keyMask, pMoveScratch, true);
 }

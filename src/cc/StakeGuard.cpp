@@ -23,6 +23,88 @@
 
 extern int32_t VERUS_MIN_STAKEAGE;
 
+typedef struct ccFulfillmentCheck {
+    std::vector<CPubKey> &vPK;
+    std::vector<uint32_t> &vCount;
+} ccFulfillmentCheck;
+
+// to figure out which node is signed
+int CCFulfillmentVisitor(CC *cc, struct CCVisitor visitor)
+{
+    //printf("cc_typeName: %s, cc_isFulfilled: %x, cc_isAnon: %x, cc_typeMask: %x, cc_condToJSONString:\n%s\n",
+    //       cc_typeName(cc), cc_isFulfilled(cc), cc_isAnon(cc), cc_typeMask(cc), cc_conditionToJSONString(cc));
+
+    if (strcmp(cc_typeName(cc), "secp256k1-sha-256") == 0)
+    {
+        cJSON *json = cc_conditionToJSON(cc);
+        if (json)
+        {
+            cJSON *pubKeyNode = json->child->next;
+            if (strcmp(pubKeyNode->string, "publicKey") == 0)
+            {
+                ccFulfillmentCheck *pfc = (ccFulfillmentCheck *)(visitor.context);
+
+                //printf("public key: %s\n", pubKeyNode->valuestring);
+                CPubKey pubKey = CPubKey(ParseHex(pubKeyNode->valuestring));
+
+                for (int i = 0; i < pfc->vPK.size(); i++)
+                {
+                    if (i < pfc->vCount.size() && (pfc->vPK[i] == pubKey))
+                    {
+                        pfc->vCount[i]++;
+                    }
+                }
+            }
+            cJSON_free(json);
+        }
+    }
+    return 1;
+}
+
+int IsCCFulfilled(CC *cc, ccFulfillmentCheck *ctx)
+{
+    struct CCVisitor visitor = {&CCFulfillmentVisitor, NULL, 0, (void *)ctx};
+    cc_visit(cc, visitor);
+
+    //printf("count key 1: %d, count key 2: %d\n", ctx->vCount[0], ctx->vCount[1]);
+    return ctx->vCount[0];
+}
+
+bool StakeWithoutGuardSignature(const CTransaction &stakeTx, const CScript &sourceScript, CMutableTransaction &prunedTx)
+{
+    prunedTx = CMutableTransaction(stakeTx);
+    COptCCParams p;
+    if (!(sourceScript.IsPayToCryptoCondition(p) && p.IsValid() && p.evalCode == EVAL_STAKEGUARD) || !stakeTx.vin.size())
+    {
+        return true;
+    }
+    CCcontract_info *cp, C;
+    cp = CCinit(&C, EVAL_STAKEGUARD);
+    if (p.version >= p.VERSION_V3)
+    {
+        std::vector<unsigned char> ffVec = GetFulfillmentVector(stakeTx.vin[0].scriptSig);
+        CSmartTransactionSignatures smartSigs(std::vector<unsigned char>(ffVec.begin(), ffVec.end()));
+        if (!smartSigs.IsValid())
+        {
+            return false;
+        }
+        if (smartSigs.signatures.erase(CPubKey(ParseHex(cp->CChexstr)).GetID()))
+        {
+            prunedTx.vin[0].scriptSig = CScript() << smartSigs.AsVector();
+        }
+        return true;
+    }
+    // a pre-V3 fulfillment carries exactly one fulfilled branch of the 1-of-2, so the guard key present
+    // means the guard branch was taken and the staker did not sign
+    std::vector<uint32_t> vc = {0};
+    std::vector<CPubKey> keys({CPubKey(ParseHex(cp->CChexstr))});
+    ccFulfillmentCheck fc = {keys, vc};
+    CC *cc = GetCryptoCondition(stakeTx.vin[0].scriptSig);
+    bool guardSigned = cc && IsCCFulfilled(cc, &fc);
+    if (cc) cc_free(cc);
+    return !guardSigned;
+}
+
 // this validates the format of the stake transaction and, optionally, whether or not it is
 // properly signed to spend the source stake.
 // it does not validate the relationship to a coinbase guard, PoS eligibility or the actual stake spend.
@@ -47,60 +129,54 @@ bool ValidateStakeTransaction(const CCurrencyDefinition &sourceChain, const CTra
         {
             return true;
         }
-        else if (myGetTransaction(stakeTx.vin[0].prevout.hash, srcTx, blkHash))
+        else if (myGetTransaction(stakeTx.vin[0].prevout.hash, srcTx, blkHash) &&
+                 stakeTx.vin[0].prevout.n < srcTx.vout.size())
         {
-            // see if we should only allow staking with funds held under IDs native to this chain
-            // if so, only outputs specifically to a valid ID and no other destination can stake
             if (sourceChain.IDStaking() && sourceChain.GetID() == ASSETCHAINS_CHAINID)
             {
                 txnouttype txType;
                 std::vector<CTxDestination> addressesRet;
                 int nRequiredRet;
-                bool canSpend;
-                extern CWallet *pwalletMain;
-                if (ExtractDestinations(srcTx.vout[stakeTx.vin[0].prevout.n].scriptPubKey,
-                                        txType,
-                                        addressesRet,
-                                        nRequiredRet,
-                                        pwalletMain,
-                                        nullptr,
-                                        &canSpend) &&
-                    canSpend)
+                COptCCParams p;
+                const CScript &srcScript = srcTx.vout[stakeTx.vin[0].prevout.n].scriptPubKey;
+                // only smart transaction outputs spendable solely by IDs native to this chain (plus the eval's own
+                // CC address) may stake on an ID staking chain, regardless of which keys this node holds
+                if (!srcScript.IsPayToCryptoCondition(p) || !p.IsValid() ||
+                    !ExtractDestinations(srcScript, txType, addressesRet, nRequiredRet) || !addressesRet.size())
                 {
-                    bool invalidOutput = false;
-                    for (auto &oneAddr : addressesRet)
+                    LogPrint("staking", "%s: Invalid stake for OPTION_IDSTAKING -- stake source must be a smart transaction output to a native ID\n", __func__);
+                    return false;
+                }
+                bool invalidOutput = false;
+                for (auto &oneAddr : addressesRet)
+                {
+                    if (oneAddr.which() == COptCCParams::ADDRTYPE_ID)
                     {
-                        if (oneAddr.which() == COptCCParams::ADDRTYPE_ID)
+                        CIdentity stakingIdentity = CIdentity::LookupIdentity(GetDestinationID(oneAddr));
+                        if (stakingIdentity.parent != ASSETCHAINS_CHAINID)
                         {
-                            CIdentity stakingIdentity = CIdentity::LookupIdentity(GetDestinationID(oneAddr));
-                            if (stakingIdentity.parent != ASSETCHAINS_CHAINID)
-                            {
-                                invalidOutput = true;
-                            }
+                            invalidOutput = true;
                         }
-                        else if (oneAddr.which() == COptCCParams::ADDRTYPE_PK ||
-                                 oneAddr.which() == COptCCParams::ADDRTYPE_PKH)
+                    }
+                    else if (oneAddr.which() == COptCCParams::ADDRTYPE_PK ||
+                            oneAddr.which() == COptCCParams::ADDRTYPE_PKH)
+                    {
+                        CCcontract_info CC;
+                        CCcontract_info *cp;
+                        cp = CCinit(&CC, p.evalCode);
+                        if (GetDestinationID(oneAddr) != GetDestinationID(DecodeDestination(CC.unspendableCCaddr)))
                         {
-                            // check for known, standard eval output
-                            COptCCParams p;
-                            if (!srcTx.vout[stakeTx.vin[0].prevout.n].scriptPubKey.IsPayToCryptoCondition(p))
-                            {
-                                LogPrint("staking", "%s: internal error - this should never happen\n", __func__);
-                                return false;
-                            }
-                            CCcontract_info CC;
-                            CCcontract_info *cp;
-                            cp = CCinit(&CC, p.evalCode);
-                            if (GetDestinationID(oneAddr) != GetDestinationID(DecodeDestination(CC.unspendableCCaddr)))
-                            {
-                                invalidOutput = true;
-                            }
+                            invalidOutput = true;
                         }
-                        if (invalidOutput)
-                        {
-                            LogPrint("staking", "%s: Invalid stake for OPTION_IDSTAKING -- only outputs spendable to native ID of chain may stake\n", __func__);
-                            return false;
-                        }
+                    }
+                    else
+                    {
+                        invalidOutput = true;
+                    }
+                    if (invalidOutput)
+                    {
+                        LogPrint("staking", "%s: Invalid stake for OPTION_IDSTAKING -- only outputs spendable to native ID of chain may stake\n", __func__);
+                        return false;
                     }
                 }
             }
@@ -134,10 +210,17 @@ bool ValidateStakeTransaction(const CCurrencyDefinition &sourceChain, const CTra
                         std::map<uint160, std::pair<int, std::vector<std::vector<unsigned char>>>> idAddressMap;
                         idAddressMap = ServerTransactionSignatureChecker::ExtractIDMap(srcTx.vout[stakeTx.vin[0].prevout.n].scriptPubKey, stakeParams.blkHeight, true);
 
-                        if (VerifyScript(stakeTx.vin[0].scriptSig,
+                        CMutableTransaction prunedTx;
+                        if (!StakeWithoutGuardSignature(stakeTx, srcTx.vout[stakeTx.vin[0].prevout.n].scriptPubKey, prunedTx))
+                        {
+                            return false;
+                        }
+                        const CTransaction checkTx(prunedTx);
+
+                        if (VerifyScript(checkTx.vin[0].scriptSig,
                                          srcTx.vout[stakeTx.vin[0].prevout.n].scriptPubKey,
                                          MANDATORY_SCRIPT_VERIFY_FLAGS,
-                                         TransactionSignatureChecker(&stakeTx, (uint32_t)0, srcTx.vout[stakeTx.vin[0].prevout.n].nValue, &idAddressMap),
+                                         TransactionSignatureChecker(&checkTx, (uint32_t)0, srcTx.vout[stakeTx.vin[0].prevout.n].nValue, &idAddressMap),
                                          consensusBranchId))
                         {
                             return true;
@@ -221,14 +304,14 @@ bool MakeGuardedOutput(CAmount value, CTxDestination &dest, CTransaction &stakeT
 // validates if a stake transaction is both valid and cheating, defined by:
 // the same exact utxo source, a target block height of later than that of the provided coinbase tx that is also targeting a fork
 // of the chain. the source transaction must be a coinbase
-bool ValidateMatchingStake(const CTransaction &ccTx, uint32_t voutNum, const CTransaction &stakeTx, bool &cheating, bool slowValidation)
+bool ValidateMatchingStake(const CTransaction &ccTx, uint32_t voutNum, const CTransaction &stakeTx, bool &cheating, uint32_t guardHeight, bool slowValidation)
 {
     // an invalid or non-matching stake transaction cannot cheat
     cheating = false;
 
     //printf("ValidateMatchingStake: ccTx.vin[0].prevout.hash: %s, ccTx.vin[0].prevout.n: %d\n", ccTx.vin[0].prevout.hash.GetHex().c_str(), ccTx.vin[0].prevout.n);
 
-    if (ccTx.IsCoinBase())
+    if (ccTx.IsCoinBase() && voutNum < ccTx.vout.size())
     {
         CStakeParams p;
         if (ValidateStakeTransaction(stakeTx, p, slowValidation))
@@ -250,13 +333,13 @@ bool ValidateMatchingStake(const CTransaction &ccTx, uint32_t voutNum, const CTr
 
                     if (utxo == stakeInfo.utxo)
                     {
-                        if (p.prevHash != stakeInfo.prevHash && p.blkHeight >= stakeInfo.height)
+                        if (p.prevHash != stakeInfo.prevHash && p.blkHeight >= guardHeight)
                         {
                             cheating = true;
                             return true;
                         }
                         // if block height is equal and we are at the else, prevHash must have been equal
-                        else if (p.blkHeight >= stakeInfo.height)
+                        else if (p.blkHeight >= guardHeight)
                         {
                             return true;
                         }
@@ -302,13 +385,13 @@ bool ValidateMatchingStake(const CTransaction &ccTx, uint32_t voutNum, const CTr
 }
 
 // this attaches an opret to a mutable transaction that provides the necessary evidence of a signed, cheating stake transaction
-bool MakeCheatEvidence(CMutableTransaction &mtx, const CTransaction &ccTx, uint32_t voutNum, const CTransaction &cheatTx)
+bool MakeCheatEvidence(CMutableTransaction &mtx, const CTransaction &ccTx, uint32_t voutNum, const CTransaction &cheatTx, uint32_t checkHeight)
 {
     std::vector<unsigned char> vch;
     CDataStream s = CDataStream(SER_DISK, PROTOCOL_VERSION);
     bool isCheater = false;
 
-    if (ValidateMatchingStake(ccTx, voutNum, cheatTx, isCheater, true) && isCheater)
+    if (ValidateMatchingStake(ccTx, voutNum, cheatTx, isCheater, checkHeight, true) && isCheater)
     {
         CTxOut vOut = CTxOut();
         int64_t opretype_stakecheat = OPRETTYPE_STAKECHEAT;
@@ -370,53 +453,6 @@ bool PrecheckStakeGuardOutput(const CTransaction &tx, int32_t outNum, CValidatio
     return RawPrecheckStakeGuardOutput(tx, outNum, state);
 }
 
-typedef struct ccFulfillmentCheck {
-    std::vector<CPubKey> &vPK;
-    std::vector<uint32_t> &vCount;
-} ccFulfillmentCheck;
-
-// to figure out which node is signed
-int CCFulfillmentVisitor(CC *cc, struct CCVisitor visitor)
-{
-    //printf("cc_typeName: %s, cc_isFulfilled: %x, cc_isAnon: %x, cc_typeMask: %x, cc_condToJSONString:\n%s\n",
-    //       cc_typeName(cc), cc_isFulfilled(cc), cc_isAnon(cc), cc_typeMask(cc), cc_conditionToJSONString(cc));
-
-    if (strcmp(cc_typeName(cc), "secp256k1-sha-256") == 0)
-    {
-        cJSON *json = cc_conditionToJSON(cc);
-        if (json)
-        {
-            cJSON *pubKeyNode = json->child->next;
-            if (strcmp(pubKeyNode->string, "publicKey") == 0)
-            {
-                ccFulfillmentCheck *pfc = (ccFulfillmentCheck *)(visitor.context);
-
-                //printf("public key: %s\n", pubKeyNode->valuestring);
-                CPubKey pubKey = CPubKey(ParseHex(pubKeyNode->valuestring));
-
-                for (int i = 0; i < pfc->vPK.size(); i++)
-                {
-                    if (i < pfc->vCount.size() && (pfc->vPK[i] == pubKey))
-                    {
-                        pfc->vCount[i]++;
-                    }
-                }
-            }
-            cJSON_free(json);
-        }
-    }
-    return 1;
-}
-
-int IsCCFulfilled(CC *cc, ccFulfillmentCheck *ctx)
-{
-    struct CCVisitor visitor = {&CCFulfillmentVisitor, NULL, 0, (void *)ctx};
-    cc_visit(cc, visitor);
-
-    //printf("count key 1: %d, count key 2: %d\n", ctx->vCount[0], ctx->vCount[1]);
-    return ctx->vCount[0];
-}
-
 bool StakeGuardValidate(struct CCcontract_info *cp, Eval* eval, const CTransaction &tx, uint32_t nIn, bool fulfilled)
 {
     // WARNING: this has not been tested combined with time locks
@@ -439,7 +475,8 @@ bool StakeGuardValidate(struct CCcontract_info *cp, Eval* eval, const CTransacti
     CC *cc = GetCryptoCondition(tx.vin[nIn].scriptSig);
 
     // tx is the spending tx, the cc transaction comes back in txOut
-    bool validCCParams = GetCCParams(eval, tx, nIn, txOut, preConditions, params);
+    uint32_t checkHeight = 0;
+    bool validCCParams = GetCCParams(eval, tx, nIn, txOut, preConditions, params, &checkHeight);
     COptCCParams ccp;
     if (preConditions.size() > 0)
     {
@@ -493,7 +530,7 @@ bool StakeGuardValidate(struct CCcontract_info *cp, Eval* eval, const CTransacti
                 catch (...)
                 {
                 }
-                if (checkOK && !ValidateMatchingStake(txOut, tx.vin[0].prevout.n, cheatTx, validCheat, true))
+                if (checkOK && !ValidateMatchingStake(txOut, tx.vin[0].prevout.n, cheatTx, validCheat, checkHeight, true))
                 {
                     validCheat = false;
                 }
@@ -537,7 +574,7 @@ bool StakeGuardValidate(struct CCcontract_info *cp, Eval* eval, const CTransacti
                     catch (...)
                     {
                     }
-                    if (checkOK && !ValidateMatchingStake(txOut, tx.vin[0].prevout.n, cheatTx, validCheat, true))
+                    if (checkOK && !ValidateMatchingStake(txOut, tx.vin[0].prevout.n, cheatTx, validCheat, checkHeight, true))
                     {
                         validCheat = false;
                     }

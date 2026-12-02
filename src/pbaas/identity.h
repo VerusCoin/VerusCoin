@@ -474,7 +474,12 @@ public:
     CIdentity(const CScript &scriptPubKey);
     CIdentity(const std::vector<unsigned char> &asVector)
     {
-        ::FromVector(asVector, *this);
+        bool success = false;
+        ::FromVector(asVector, *this, &success);
+        if (!success)
+        {
+            nVersion = VERSION_INVALID;
+        }
     }
 
     ADD_SERIALIZE_METHODS;
@@ -839,9 +844,11 @@ public:
     static CScript TransparentOutput(const CIdentityID &destinationID);
 
     // creates an output script to control updates to this identity
-    CScript IdentityUpdateOutputScript(uint32_t height, const std::vector<CTxDestination> *indexDests=nullptr) const;
+    CScript IdentityUpdateOutputScript(uint32_t height, const std::vector<CTxDestination> *indexDests=nullptr, const COptCCParams *pPrimaryShape=nullptr) const;
 
     bool IsInvalidMutation(const CIdentity &newIdentity, uint32_t height, uint32_t expiryHeight) const;
+
+    static bool IdentityNeedsCurrencyFlag(const CIdentity &oldIdentity, uint32_t height);
 
     bool IsPrimaryMutation(const CIdentity &newIdentity, uint32_t height) const
     {

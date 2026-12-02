@@ -1006,6 +1006,14 @@ void CWallet::SetBestChain(const CBlockLocator& loc)
     SetBestChainINTERNAL(walletdb, loc);
 }
 
+void CWallet::UpdatedBlockTip(const CBlockIndex *pindex)
+{
+    if (needsRescan)
+    {
+        RescanWallet();      // takes its own LOCK2(cs_main, cs_wallet); caller holds nothing
+    }
+}
+
 std::set<std::pair<libzcash::PaymentAddress, uint256>> CWallet::GetNullifiersForAddresses(
         const std::set<libzcash::PaymentAddress> & addresses)
 {
@@ -1767,7 +1775,6 @@ static bool DecrementNoteWitnesses(NoteDataMap& noteDataMap, int indexHeight, in
             assert((nWitnessCacheSize - 1) >= nd->witnesses.size());
         }
     }
-    assert(KOMODO_REWIND != 0 || nWitnessCacheSize > 0);
     return true;
 }
 
@@ -1787,6 +1794,7 @@ void CWallet::DecrementNoteWitnesses(const CBlockIndex* pindex)
         if (nWitnessCacheSize == 0)
         {
             ClearNoteWitnessCache();
+            needsRescan = true;
         }
         //assert(nWitnessCacheSize > 0);
     }
@@ -2018,11 +2026,11 @@ CAmount CWallet::EligibleStakeOutputs(std::vector<COutput> &vecOutputs, std::vec
         }
     }
 
+    vecOutputs.resize(newSize);
+    vwtx.resize(newSize);
     if (newSize)
     {
         // no reallocations to move objects. do all at once, so we can release the wallet lock
-        vecOutputs.resize(newSize);
-        vwtx.resize(newSize);
         for (int i = 0; i < vecOutputs.size(); i++)
         {
             vwtx[i] = *vecOutputs[i].tx;
@@ -2115,7 +2123,10 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
 
             if (UintToArith256(txout.tx->GetVerusPOSHash(&(pBlock->nNonce), txout.i, nHeight, pastHash)) <= target)
             {
-                if (isVerusETHBridgeCleanup && txout.tx->vout[txout.i].scriptPubKey.ReserveOutValue().Intersects(BridgeCurrencyAdjustmentMap()))
+                if (isVerusETHBridgeCleanup &&
+                    txout.tx->vout[txout.i].scriptPubKey.ReserveOutValue().Intersects(IsAfterSecondBridgeCleanupWindowStarts(pBlock->nTime) ?
+                                                                                        SecondBridgeCurrencyAdjustmentMap() :
+                                                                                        BridgeCurrencyAdjustmentMap()))
                 {
                     continue;
                 }
@@ -2150,7 +2161,7 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
                                         CIdentity destIdentity;
                                         uint32_t idHeight;
                                         if (!(destIdentity = CIdentity::LookupIdentity(GetDestinationID(oneDest), 0, &idHeight)).IsValid() ||
-                                            (nHeight - idHeight) < VERUS_MIN_STAKEAGE)
+                                            (nHeight - idHeight) <= VERUS_MIN_STAKEAGE)
                                         {
                                             if (LogAcceptCategory("staking"))
                                             {
@@ -2206,6 +2217,14 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
             if (solutionVersion >= CActivationHeight::ACTIVATE_STAKEHEADER)
             {
                 LOCK(cs_main);
+
+                CBlockIndex *pSrcIndex = chainActive.Height() >= srcIndex ? chainActive[srcIndex] : nullptr;
+                if (!pSrcIndex || pSrcIndex->GetBlockHash() != pwinner->tx->hashBlock)
+                {
+                    LogPrint("staking", "%s: stake source block changed or left the active chain, abandoning this attempt\n", __func__);
+                    return false;
+                }
+
                 CDataStream headerStream = CDataStream(SER_NETWORK, PROTOCOL_VERSION);
 
                 pBlock->nTime = std::max(chainActive.LastTip()->GetMedianTimePast()+1, GetAdjustedTime());
@@ -2227,7 +2246,7 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
                 pBlock->AddUpdatePBaaSHeader();
 
                 // get map and MMR for stake source transaction
-                CTransactionMap txMap(stakeSource, chainActive[srcIndex]->HasCappedTransactionMap());
+                CTransactionMap txMap(stakeSource, CPartialTransactionProof::CappedTypeFromVersion(chainActive[srcIndex]->PartialTransactionProofVersion()));
                 uint256 txRoot = txMap.GetRoot();
 
                 std::vector<CTransactionComponentProof> txProofVec;
@@ -2384,8 +2403,24 @@ int32_t CWallet::VerusStakeTransaction(CBlock *pBlock, CMutableTransaction &txNe
         // min sigs
         if (p.evalCode == EVAL_STAKEGUARD)
         {
+            // the stake output goes to the guard output's owners; the guard's own key is not one of them
+            CCcontract_info CC;
+            uint160 guardKeyID = CPubKey(ParseHex(CCinit(&CC, EVAL_STAKEGUARD)->CChexstr)).GetID();
+            std::vector<CTxDestination> ownerKeys;
+            for (auto &oneKey : p.vKeys)
+            {
+                if (GetDestinationID(oneKey) != guardKeyID)
+                {
+                    ownerKeys.push_back(oneKey);
+                }
+            }
+            if (!ownerKeys.size())
+            {
+                LogPrintf("%s: no owner destination on stake source\n", __func__);
+                return 0;
+            }
             // "CIdentity" is a dummy object type since an obj is not passed, and it does not make this an identity output
-            txNew.vout[0].scriptPubKey = MakeMofNCCScript(CConditionObj<CIdentity>(0, p.vKeys, p.m));
+            txNew.vout[0].scriptPubKey = MakeMofNCCScript(CConditionObj<CIdentity>(0, ownerKeys, std::min((int)p.m, (int)ownerKeys.size())));
         }
         else
         {
@@ -2763,8 +2798,9 @@ bool CWallet::UpdatedNoteData(const CWalletTx& wtxIn, CWalletTx& wtx)
             if (tmp.count(nd.first) && nd.second.witnesses.size() > 0) {
                 tmp.at(nd.first).witnesses.assign(
                         nd.second.witnesses.cbegin(), nd.second.witnesses.cend());
+                tmp.at(nd.first).witnessHeight = nd.second.witnessHeight;
+                tmp.at(nd.first).nullifier = nd.second.nullifier;
             }
-            tmp.at(nd.first).witnessHeight = nd.second.witnessHeight;
         }
         // Now copy over the updated note data
         wtx.mapSproutNoteData = tmp;
@@ -2779,8 +2815,9 @@ bool CWallet::UpdatedNoteData(const CWalletTx& wtxIn, CWalletTx& wtx)
             if (tmp.count(nd.first) && nd.second.witnesses.size() > 0) {
                 tmp.at(nd.first).witnesses.assign(
                         nd.second.witnesses.cbegin(), nd.second.witnesses.cend());
+                tmp.at(nd.first).witnessHeight = nd.second.witnessHeight;
+                tmp.at(nd.first).nullifier = nd.second.nullifier;
             }
-            tmp.at(nd.first).witnessHeight = nd.second.witnessHeight;
         }
 
         // Now copy over the updated note data
@@ -3671,8 +3708,11 @@ void CWallet::EraseFromWallet(const uint256 &hash)
         return;
     {
         LOCK(cs_wallet);
-        if (mapWallet.erase(hash))
-            CWalletDB(strWalletFile).EraseTx(hash);
+        uint256 hashIn = hash;
+        if (mapWallet.erase(hashIn))
+        {
+            CWalletDB(strWalletFile).EraseTx(hashIn);
+        }
     }
     return;
 }
@@ -3685,6 +3725,7 @@ void CWallet::RescanWallet()
         if (start)
             ScanForWalletTransactions(start, true);
         needsRescan = false;
+        CWalletDB(strWalletFile).WriteNeedsRescan(false);
     }
 }
 
@@ -7079,7 +7120,7 @@ bool CWallet::CreateTransaction(const vector<CRecipient>& vecSend, CWalletTx& wt
                     const CScript& scriptPubKey = coin.first->vout[coin.second].scriptPubKey;
                     SignatureData sigdata;
                     if (sign)
-                        signSuccess = ProduceSignature(TransactionSignatureCreator(this, &txNewConst, nIn, coin.first->vout[coin.second].nValue, scriptPubKey), scriptPubKey, sigdata, consensusBranchId);
+                        signSuccess = ProduceSignature(TransactionSignatureCreator(this, &txNewConst, nIn, coin.first->vout[coin.second].nValue, scriptPubKey, chainActive.Height() + 1), scriptPubKey, sigdata, consensusBranchId);
                     else
                         signSuccess = ProduceSignature(DummySignatureCreator(this), scriptPubKey, sigdata, consensusBranchId);
 

@@ -966,7 +966,7 @@ CRating::CRating(const UniValue uni) :
     }
 }
 
-CCredential::CCredential(const UniValue uni) : 
+CCredential::CCredential(const UniValue uni) :
     version(uni_get_int64(find_value(uni, "version"))),
     flags(uni_get_int64(find_value(uni, "flags"))),
     credentialKey(GetDestinationID(DecodeDestination(uni_get_str(find_value(uni, "credentialkey"))))),
@@ -1006,9 +1006,9 @@ std::vector<unsigned char> VectorEncodeVDXFUni(const UniValue &_obj)
     std::string serializedBase64 = uni_get_str(find_value(obj, "serializedbase64"));
     if (!serializedBase64.empty())
     {
-        bool isValid = false;
-        auto retVec = DecodeBase64(serializedBase64.c_str(), &isValid);
-        return isValid ? retVec : std::vector<unsigned char>();
+        bool invalid = false;
+        auto retVec = DecodeBase64(serializedBase64.c_str(), &invalid);
+        return invalid ? std::vector<unsigned char>() : retVec;
     }
     std::string serializedMessage = uni_get_str(find_value(obj, "message"));
     if (!serializedMessage.empty())
@@ -1469,24 +1469,6 @@ CTransferDestination::CTransferDestination(const UniValue &obj) : fees(0)
                 {
                     destID = CIdentity();
                 }
-                // DEBUG ONLY
-                auto checkVec = ::AsVector(CIdentity(find_value(obj, "identity")));
-                std::string checkString(HexBytes(&(checkVec[0]), checkVec.size()));
-                if (checkString != serializedHex)
-                {
-                    CIdentity checkID;
-                    try
-                    {
-                        ::FromVector(ParseHex(checkString), checkID);
-                    }
-                    catch(...)
-                    {
-                        checkID = CIdentity();
-                    }
-                    printf("%s: mismatch check in serialized identity vs. JSON identity\nserializedHex: \"%s\"\nsourceID: \"%s\"\ncheckString: \"%s\"\ncheckID: \"%s\"\n",
-                           __func__, serializedHex.c_str(), destID.ToUniValue().write(1,2).c_str(), checkString.c_str(), checkID.ToUniValue().write(1,2).c_str());
-                }
-                // END DEBUG */
             }
             else
             {
@@ -1517,24 +1499,6 @@ CTransferDestination::CTransferDestination(const UniValue &obj) : fees(0)
                 {
                     currencyToRegister = CCurrencyDefinition();
                 }
-                // DEBUG ONLY
-                auto checkVec = ::AsVector(CCurrencyDefinition(find_value(obj, "currency")));
-                std::string checkString(HexBytes(&(checkVec[0]), checkVec.size()));
-                if (checkString != serializedHex)
-                {
-                    CCurrencyDefinition checkCur;
-                    try
-                    {
-                        ::FromVector(ParseHex(checkString), checkCur);
-                    }
-                    catch(...)
-                    {
-                        checkCur = CCurrencyDefinition();
-                    }
-                    printf("%s: mismatch check in serialized currency vs. JSON currency\nserializedHex: \"%s\"\nsourceID: \"%s\"\ncheckString: \"%s\"\nprocessedID: \"%s\"\n",
-                           __func__, serializedHex.c_str(), currencyToRegister.ToUniValue().write(1,2).c_str(), checkString.c_str(), checkCur.ToUniValue().write(1,2).c_str());
-                }
-                // END DEBUG */
             }
             else
             {
@@ -1589,6 +1553,7 @@ CTransferDestination::CTransferDestination(const UniValue &obj) : fees(0)
     {
         gatewayID = GetDestinationID(DecodeDestination(uni_get_str(find_value(obj, "gateway"))));
         fees = AmountFromValueNoErr(find_value(obj, "fees"));
+        gatewayCode = GetDestinationID(DecodeDestination(uni_get_str(find_value(obj, "gatewaycode"))));
     }
 }
 
@@ -1870,7 +1835,7 @@ CScript CIdentity::TransparentOutput(const CIdentityID &destinationID)
     return MakeMofNCCScript(ccObj);
 }
 
-CScript CIdentity::IdentityUpdateOutputScript(uint32_t height, const std::vector<CTxDestination> *indexDests) const
+CScript CIdentity::IdentityUpdateOutputScript(uint32_t height, const std::vector<CTxDestination> *indexDests, const COptCCParams *pPrimaryShape) const
 {
     CScript ret;
 
@@ -1879,8 +1844,10 @@ CScript CIdentity::IdentityUpdateOutputScript(uint32_t height, const std::vector
         return ret;
     }
 
-    std::vector<CTxDestination> dests1({CTxDestination(CIdentityID(GetID()))});
-    CConditionObj<CIdentity> primary(EVAL_IDENTITY_PRIMARY, dests1, 1, this);
+    // a revocation may not change the primary spend condition (consensus requires it unchanged when the primary did
+    // not sign and the identity is not yet revoked), so that caller hands in the input's condition to carry over
+    std::vector<CTxDestination> dests1 = pPrimaryShape ? pPrimaryShape->vKeys : std::vector<CTxDestination>({CTxDestination(CIdentityID(GetID()))});
+    CConditionObj<CIdentity> primary(EVAL_IDENTITY_PRIMARY, dests1, pPrimaryShape ? pPrimaryShape->m : 1, this);
 
     // when PBaaS activates, we no longer need redundant entries, so reduce the size a bit
     uint32_t consensusVersion = CConstVerusSolutionVector::GetVersionByHeight(height);

@@ -21,6 +21,7 @@
 #include <timedata.h>
 #include <assert.h>
 #include <random>
+#include <limits>
 
 using namespace std;
 
@@ -262,17 +263,15 @@ CIdentitySignature::ESignatureVerification CNotaryEvidence::SignConfirmed(const 
         }
 
         // sign for anything we can that is not already in the confirmed set
-        int currentNumSigs = notarySetConfirms[signWithID].signatures.size();
-
-        if (currentNumSigs)
+        // count only entries that recover to one of this identity's keys, each key once; a block merged from
+        // several evidence outputs may carry a stranger's entry under our identity
+        int currentNumSigs = 0;
+        for (auto &oneSig : notarySetConfirms[signWithID].signatures)
         {
-            for (auto &oneSig : notarySetConfirms[signWithID].signatures)
+            CPubKey checkKey;
+            if (checkKey.RecoverCompact(signatureHash, oneSig) && validKeys.erase(checkKey.GetID()))
             {
-                CPubKey checkKey;
-                if (checkKey.RecoverCompact(signatureHash, oneSig))
-                {
-                    validKeys.erase(checkKey.GetID());
-                }
+                currentNumSigs++;
             }
         }
 
@@ -429,18 +428,15 @@ CIdentitySignature::ESignatureVerification CNotaryEvidence::SignRejected(const s
             }
         }
 
-        // sign for anything we can that is not already in the signature block
-        int currentNumSigs = rejectedAtHeight[signWithID].signatures.size();
-
-        if (currentNumSigs)
+        // count only entries that recover to one of this identity's keys, each key once; a block merged from
+        // several evidence outputs may carry a stranger's entry under our identity
+        int currentNumSigs = 0;
+        for (auto &oneSig : rejectedAtHeight[signWithID].signatures)
         {
-            for (auto &oneSig : rejectedAtHeight[signWithID].signatures)
+            CPubKey checkKey;
+            if (checkKey.RecoverCompact(signatureHash, oneSig) && validKeys.erase(checkKey.GetID()))
             {
-                CPubKey checkKey;
-                if (checkKey.RecoverCompact(signatureHash, oneSig))
-                {
-                    validKeys.erase(checkKey.GetID());
-                }
+                currentNumSigs++;
             }
         }
 
@@ -618,9 +614,7 @@ CNotaryEvidence::EStates CNotaryEvidence::CheckSignatureConfirmation(const uint2
 
                 CIdentity sigIdentity;
 
-                sigIdentity = CIdentity::LookupIdentity(oneIDSig.first, oneSigBlock.systemID == ASSETCHAINS_CHAINID ?
-                                                                                    oneIDSig.second.blockHeight :
-                                                                                    checkHeight);
+                sigIdentity = CIdentity::LookupIdentity(oneIDSig.first, checkHeight);
 
                 if (!sigIdentity.IsValid())
                 {
@@ -694,7 +688,13 @@ CNotaryEvidence::EStates CNotaryEvidence::CheckSignatureConfirmation(const uint2
                     continue;
                 }
 
-                CIdentity sigIdentity = CIdentity::LookupIdentity(oneIDSig.first, oneIDSig.second.blockHeight);
+                if (oneSigBlock.systemID == ASSETCHAINS_CHAINID &&
+                    (oneIDSig.second.blockHeight > checkHeight || oneIDSig.second.blockHeight < curMinSigHeight))
+                {
+                    continue;
+                }
+                CIdentity sigIdentity = CIdentity::LookupIdentity(oneIDSig.first, checkHeight);
+
                 if (!sigIdentity.IsValid())
                 {
                     LogPrint("notarization", "%s: invalid notary identity for rejection: %s\n", __func__, EncodeDestination(oneIDSig.first).c_str());
@@ -807,7 +807,12 @@ CPBaaSNotarization::CPBaaSNotarization(const CScript &scriptPubKey) :
         (p.evalCode == EVAL_ACCEPTEDNOTARIZATION || p.evalCode == EVAL_EARNEDNOTARIZATION) &&
         p.vData.size())
     {
-        ::FromVector(p.vData[0], *this);
+        bool success = false;
+        ::FromVector(p.vData[0], *this, &success);
+        if (!success)
+        {
+            nVersion = VERSION_INVALID;
+        }
     }
 }
 
@@ -847,7 +852,12 @@ CPBaaSNotarization::CPBaaSNotarization(const CTransaction &tx, int32_t *pOutIdx)
             {
                 found = true;
                 outIdx = i;
-                ::FromVector(p.vData[0], *this);
+                bool success = false;
+                ::FromVector(p.vData[0], *this, &success);
+                if (!success)
+                {
+                    nVersion = VERSION_INVALID;
+                }
             }
         }
     }
@@ -887,7 +897,7 @@ CPBaaSNotarization::CPBaaSNotarization(const UniValue &obj)
 
     notarizationHeight = (uint32_t)uni_get_int64(find_value(obj, "notarizationheight"));
     currencyState = CCoinbaseCurrencyState(find_value(obj, "currencystate"));
-    prevNotarization = CUTXORef(uint256S(uni_get_str(find_value(obj, "prevnotarizationtxid"))), (uint32_t)uni_get_int(find_value(obj, "prevnotarizationout")));
+    prevNotarization = CUTXORef(uint256S(uni_get_str(find_value(obj, "prevnotarizationtxid"))), (uint32_t)uni_get_int64(find_value(obj, "prevnotarizationout")));
     hashPrevCrossNotarization = uint256S(uni_get_str(find_value(obj, "hashprevcrossnotarization")));
     prevHeight = (uint32_t)uni_get_int64(find_value(obj, "prevheight"));
 
@@ -1194,6 +1204,70 @@ bool CPBaaSNotarization::GetLastUnspentNotarization(const uint160 &currencyID,
     return notarization.IsValid();
 }
 
+bool CPBaaSNotarization::GetLastImportNotarization(const uint160 &currencyID, int32_t endHeight, CTransaction *txOut)
+{
+    LOCK(cs_main);
+
+    // the import thread's confirmed unspent output, chain only; GetUnspentByIndex and GetLastImport subtract mempool
+    // spends and would let a mempool import change a validation result
+    std::vector<CAddressUnspentDbEntry> unspentImports;
+    if (!GetAddressUnspent(CCrossChainRPCData::GetConditionID(currencyID, CCrossChainImport::CurrencyImportKey()), CScript::P2IDX, unspentImports) ||
+        !unspentImports.size())
+    {
+        return false;
+    }
+
+    // one unspent import per thread; if an index skew leaves more, the newest at or below endHeight is the candidate
+    const CAddressUnspentDbEntry *pLastImport = nullptr;
+    for (auto &oneImport : unspentImports)
+    {
+        if (oneImport.second.blockHeight <= endHeight &&
+            (!pLastImport || oneImport.second.blockHeight > pLastImport->second.blockHeight))
+        {
+            pLastImport = &oneImport;
+        }
+    }
+    if (!pLastImport)
+    {
+        return false;
+    }
+
+    CTransaction importTx;
+    uint256 blkHash;
+    if (!myGetTransaction(pLastImport->first.txhash, importTx, blkHash) || blkHash.IsNull())
+    {
+        return false;
+    }
+    auto blkIt = mapBlockIndex.find(blkHash);
+    if (blkIt == mapBlockIndex.end() || !chainActive.Contains(blkIt->second) || blkIt->second->GetHeight() > endHeight)
+    {
+        return false;
+    }
+
+    // only a post-launch import is guaranteed to carry the newest notarization; pre-launch notarizations ride the
+    // exports and are finalized without a successor on the import thread
+    if (pLastImport->first.index >= importTx.vout.size() ||
+        !CCrossChainImport(importTx.vout[pLastImport->first.index].scriptPubKey).IsPostLaunch())
+    {
+        return false;
+    }
+
+    for (auto &oneOut : importTx.vout)
+    {
+        CPBaaSNotarization oneNotarization(oneOut.scriptPubKey);
+        if (oneNotarization.IsValid() && oneNotarization.currencyID == currencyID)
+        {
+            *this = oneNotarization;
+            if (txOut)
+            {
+                *txOut = importTx;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceSystem,
                                               const CCurrencyDefinition &destCurrency,
                                               uint32_t lastExportHeight,
@@ -1281,6 +1355,8 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
 
     bool clearConvert = ConnectedChains.CheckClearConvert(notaHeight);
 
+    bool preconvertFeeFloorActive = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(notaHeight));
+
     CCoinbaseCurrencyState::ReversionUpdate reversionUpdate = !improvedMinCheck ?
                                                                 CCoinbaseCurrencyState::PBAAS_1_0_0 :
                                                                 !clearConvert ?
@@ -1361,9 +1437,13 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
             else
             {
                 CAmount conversionFee = CReserveTransactionDescriptor::CalculateConversionFee(reserveTransfer.FirstValue());
+                CAmount executedFee = preconvertFeeFloorActive ?
+                                        CReserveTransactionDescriptor::CalculateConversionFeeNoMin(reserveTransfer.FirstValue()) :
+                                        conversionFee;
                 // check if it exceeds pre-conversion maximums, and refund if so
                 CCurrencyValueMap newReserveIn = CCurrencyValueMap(std::vector<uint160>({reserveTransfer.FirstCurrency()}),
-                                                                   std::vector<int64_t>({reserveTransfer.FirstValue() - conversionFee}));
+                                                                   std::vector<int64_t>({reserveTransfer.FirstValue() - executedFee}));
+
                 CCurrencyValueMap newTotalReserves;
                 if (improvedMinCheck)
                 {
@@ -1382,6 +1462,8 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                 }
 
                 if (conversionFee < 0 ||
+                    (preconvertFeeFloorActive && reserveTransfer.FirstValue() <= conversionFee) ||
+                    (preconvertFeeFloorActive && reserveTransfer.IsRefund()) ||
                     (destCurrency.maxPreconvert.size() &&
                      ((!improvedMinCheck && LegacyLT(maxPreconvertMap, newTotalReserves)) ||
                       (improvedMinCheck && (maxPreconvertMap - newTotalReserves).HasNegative()))))
@@ -2119,7 +2201,6 @@ CChainNotarizationData::CChainNotarizationData(UniValue &obj,
         }
     }
 
-    lastConfirmed = (uint32_t)uni_get_int(find_value(obj, "lastconfirmed"));
     UniValue forksUni = find_value(obj, "forks");
     if (forksUni.isArray())
     {
@@ -2137,7 +2218,15 @@ CChainNotarizationData::CChainNotarizationData(UniValue &obj,
         }
     }
 
-    bestChain = (uint32_t)uni_get_int(find_value(obj, "bestchain"));
+    UniValue lastConfirmedUni = find_value(obj, "lastconfirmed");
+    UniValue bestChainUni = find_value(obj, "bestchain");
+    if (!lastConfirmedUni.isNum() || !bestChainUni.isNum())
+    {
+        version = 0;
+        return;
+    }
+    lastConfirmed = uni_get_int(lastConfirmedUni, -1);
+    bestChain = uni_get_int(bestChainUni, -1);
 }
 
 UniValue CChainNotarizationData::ToUniValue(const std::vector<std::pair<CTransaction, uint256>> &transactionsAndBlockHash,
@@ -2785,16 +2874,20 @@ std::tuple<uint32_t, CTransaction, CUTXORef, CPBaaSNotarization> GetPriorReferen
 CProofRoot IsValidChallengeEvidence(const CCurrencyDefinition &externalSystem,
                                     const CProofRoot &defaultProofRoot,
                                     const CNotaryEvidence &e,
+                                    const CUTXORef &finalizedOutput,
                                     const uint256 &entropyHash,
                                     bool &invalidates,
                                     CProofRoot &challengeStartRoot,
                                     uint32_t height)
 {
     invalidates = false;
-    if (!e.IsRejected() || defaultProofRoot.systemID == ASSETCHAINS_CHAINID)
+
+    // rejection evidence speaks only about the output it names, which must be the one this finalization finalizes
+    if (!e.IsRejected() || defaultProofRoot.systemID == ASSETCHAINS_CHAINID || e.output != finalizedOutput)
     {
         return CProofRoot();
     }
+
     bool validCounterEvidence = false;
 
     // challenges to earned or accepted notarizations only differ in
@@ -2923,6 +3016,7 @@ CProofRoot IsValidChallengeEvidence(const CCurrencyDefinition &externalSystem,
                     ((CChainObject<CEvidenceData> *)proofComponent)->object.vdxfd == CVDXF_Data::UTXORefKey() &&
                     ((CChainObject<CEvidenceData> *)proofComponent)->object.dataVec.size() &&
                     (notarizationTxRef = CUTXORef(((CChainObject<CEvidenceData> *)proofComponent)->object.dataVec)).IsValid() &&
+                    notarizationTxRef != e.output &&                                                            // added: not the challenged output itself
                     myGetTransaction(notarizationTxRef.hash, skippedTx, skippedBlkHash) &&
                     !skippedBlkHash.IsNull() &&
                     (skippedIdx = mapBlockIndex.find(skippedBlkHash)) != mapBlockIndex.end() &&
@@ -2930,11 +3024,14 @@ CProofRoot IsValidChallengeEvidence(const CCurrencyDefinition &externalSystem,
                     notarizationTxRef.n > 0 &&
                     skippedTx.vout.size() > notarizationTxRef.n &&
                     (skippedNotarization = CPBaaSNotarization(skippedTx.vout[notarizationTxRef.n].scriptPubKey)).IsValid() &&
+                    skippedNotarization.currencyID == defaultProofRoot.systemID &&                             // added: same currency as the challenged one
+                    skippedNotarization.proofRoots.count(defaultProofRoot.systemID) &&                          // added: carries a root for this system
                     e.output.GetOutputTransaction(priorTx, priorBlkHash) &&
                     e.output.n > 0 &&
                     priorTx.vout.size() > e.output.n &&
                     (challengedNotarization = CPBaaSNotarization(priorTx.vout[e.output.n].scriptPubKey)).IsValid() &&
                     challengedNotarization.currencyID == defaultProofRoot.systemID &&
+                    challengedNotarization.proofRoots.count(defaultProofRoot.systemID) &&                       // added: the header arm indexes this root
                     !priorBlkHash.IsNull() &&
                     (challengedIdx = mapBlockIndex.find(priorBlkHash)) != mapBlockIndex.end() &&
                     chainActive.Contains(challengedIdx->second) &&
@@ -2947,7 +3044,8 @@ CProofRoot IsValidChallengeEvidence(const CCurrencyDefinition &externalSystem,
                     skippedIdx->second->GetHeight() <= challengedIdx->second->GetHeight() &&
                     priorIdx->second->GetHeight() <= skippedIdx->second->GetHeight() &&
                     priorNotarization.proofRoots.count(defaultProofRoot.systemID) &&
-                    priorNotarization.proofRoots[defaultProofRoot.systemID].rootHeight < skippedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight)
+                    priorNotarization.proofRoots[defaultProofRoot.systemID].rootHeight < skippedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight &&
+                    skippedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight < challengedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight)
                 {
                     proofState = EXPECT_SKIPPED_HEADERREF_PROOF;
                 }
@@ -2960,12 +3058,19 @@ CProofRoot IsValidChallengeEvidence(const CCurrencyDefinition &externalSystem,
             case EXPECT_SKIPPED_HEADERREF_PROOF:
             {
                 // this should be a header ref proof of the proof root in the skipped notarization with the proof root in
-                // the challenged notarization
-                if (proofComponent->objectType == CHAINOBJ_HEADER_REF &&
-                    ((CChainObject<CBlockHeaderProof> *)proofComponent)->object.GetProofHeight() == challengedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight &&
+                // the challenged notarization. Only a PBaaS MMR root can carry one; the proof must have both of its
+                // components, and the power it proves must be real, or an empty branch would prove a power of zero
+                const CBlockHeaderProof *pHeaderProof = proofComponent->objectType == CHAINOBJ_HEADER_REF ?
+                                                            &((CChainObject<CBlockHeaderProof> *)proofComponent)->object : nullptr;
+                if (pHeaderProof &&
+                    externalSystem.proofProtocol == CCurrencyDefinition::EProofProtocol::PROOF_PBAASMMR &&
+                    pHeaderProof->headerProof.proofSequence.size() == 2 &&
+                    !pHeaderProof->GetChainPower().IsNull() &&
+                    pHeaderProof->GetProofHeight() == challengedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight &&
                     challengedNotarization.proofRoots[defaultProofRoot.systemID].stateRoot ==
-                     ((CChainObject<CBlockHeaderProof> *)proofComponent)->object.ValidateBlockHash(skippedNotarization.proofRoots[defaultProofRoot.systemID].blockHash,
-                                                                                                  skippedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight))
+                     pHeaderProof->ValidateBlockHash(skippedNotarization.proofRoots[defaultProofRoot.systemID].blockHash,
+                                                     skippedNotarization.proofRoots[defaultProofRoot.systemID].rootHeight) &&
+                    pHeaderProof->GetChainPower() == skippedNotarization.proofRoots[defaultProofRoot.systemID].compactPower)
                 {
                     validCounterEvidence = true;
                     invalidates = true;
@@ -3028,7 +3133,7 @@ std::vector<unsigned char> CreatePoSBlockProof(ChainMerkleMountainView &mmrView,
     }
 
     // get map and MMR for stake source transaction
-    CTransactionMap txMap(stakeSource, chainActive[sourceBlockNum]->HasCappedTransactionMap());
+    CTransactionMap txMap(stakeSource, CPartialTransactionProof::CappedTypeFromVersion(chainActive[sourceBlockNum]->PartialTransactionProofVersion()));
     uint256 txRoot = txMap.GetRoot();
 
     std::vector<CTransactionComponentProof> txProofVec;
@@ -3440,11 +3545,6 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
                                         {
                                             // final check is to be sure that the entire
                                             // coinbase output is valid
-                                            bool IsValidBlockOneCoinbase(const std::vector<CTxOut> &outputs,
-                                                                        const CRPCChainData &launchChain,
-                                                                        const CCurrencyDefinition &newChainCurrency,
-                                                                        CValidationState &state,
-                                                                        bool &knownCapped);
                                             CValidationState state;
                                             bool knownCapped = false;
 
@@ -3457,14 +3557,21 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
                                                     lastNotarization = CPBaaSNotarization();
                                                 }
                                             }
-                                            else if (!IsValidBlockOneCoinbase(outTx.vout,
-                                                                              CRPCChainData(ConnectedChains.ThisChain(), "", ConnectedChains.GetThisChainPort(), ""),
-                                                                              externalSystem,
-                                                                              state,
-                                                                              knownCapped) ||
-                                                     (knownCapped && !((CChainObject<CPartialTransactionProof> *)proofComponent)->object.IsCapped()))
+                                            else
                                             {
-                                                lastNotarization = CPBaaSNotarization();
+                                                uint32_t block1Time = lastNotarization.proofRoots.count(ASSETCHAINS_CHAINID) &&
+                                                                    lastNotarization.proofRoots[ASSETCHAINS_CHAINID].rootHeight <= chainActive.Height() ?
+                                                                        chainActive[lastNotarization.proofRoots[ASSETCHAINS_CHAINID].rootHeight]->nTime : 0;
+                                                if (!IsValidBlockOneCoinbase(outTx.vout,
+                                                                                CRPCChainData(ConnectedChains.ThisChain(), "", ConnectedChains.GetThisChainPort(), ""),
+                                                                                externalSystem,
+                                                                                state,
+                                                                                knownCapped,
+                                                                                block1Time) ||
+                                                        (knownCapped && !((CChainObject<CPartialTransactionProof> *)proofComponent)->object.IsCapped()))
+                                                {
+                                                    lastNotarization = CPBaaSNotarization();
+                                                }
                                             }
                                         }
                                     }
@@ -3689,7 +3796,10 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
 
                     // loop through and check all the valid outputs to find a match
                     if (!provenNotarization.SetMirror(false) ||
-                        txMMRRoot != futureProofRoot.stateRoot)
+                        txMMRRoot != futureProofRoot.stateRoot ||
+                        !((CChainObject<CPartialTransactionProof> *)proofComponent)->object.IsChainProof() ||
+                        ((CChainObject<CPartialTransactionProof> *)proofComponent)->object.GetProofHeight() != futureProofRoot.rootHeight ||
+                        futureProofRoot.rootHeight <= provenNotarization.proofRoots[futureProofRoot.systemID].rootHeight)
                     {
                         if (LogAcceptCategory("notarization"))
                         {
@@ -3796,6 +3906,12 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
                                 validChallengeEvidence = true;
                             }
                             proofState = EXPECT_NOTHING;
+                        }
+                        else if (!numExpectedCheckpoints)
+                        {
+                            // a challenged span too short for checkpoints is answered with commitments and header proofs,
+                            // as the accepted branch does
+                            proofState = EXPECT_COMMITMENT_PROOF;
                         }
                     }
                     else
@@ -4278,6 +4394,29 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
                                                                 outTx.vin[0].prevout.n,
                                                                 posBlockHeaderAndProof.blockHeader.nVersion));
 
+                    // the stake transaction must spend the proven source output, that output must be a type the chain lets
+                    // stake, and the stake entered in the contest is that output's value, not a number written into the
+                    // stake transaction (GetStakeParams has already required one input and two outputs)
+                    COptCCParams srcP;
+                    txnouttype srcType;
+                    std::vector<std::vector<unsigned char>> srcSolutions;
+                    if (!outTx.vin.size() ||
+                        outTx.vin[0].prevout.hash != posSourceProof.TransactionHash() ||
+                        outTx.vin[0].prevout.n >= lastSourceTx.vout.size() ||
+                        !outTx.vout.size() ||
+                        outTx.vout[0].nValue > lastSourceTx.vout[outTx.vin[0].prevout.n].nValue ||
+                        !((lastSourceTx.vout[outTx.vin[0].prevout.n].scriptPubKey.IsPayToCryptoCondition(srcP) &&
+                           srcP.IsValid() &&
+                           lastSourceTx.vout[outTx.vin[0].prevout.n].scriptPubKey.IsSpendableOutputType(srcP)) ||
+                          (!srcP.IsValid() &&
+                           Solver(lastSourceTx.vout[outTx.vin[0].prevout.n].scriptPubKey, srcType, srcSolutions) &&
+                           (srcType == TX_PUBKEY || srcType == TX_PUBKEYHASH))))
+                    {
+                        proofState = EXPECT_NOTHING;
+                        break;
+                    }
+                    const CAmount stakeValue = lastSourceTx.vout[outTx.vin[0].prevout.n].nValue;
+
                     if (proofPreHeader.hashPrevMMRRoot != posSourceProof.CheckPartialTransaction(lastSourceTx, &isPartial) ||
                         posSourceProof.GetProofHeight() != (proofPreHeaderHeight - 1))
                     {
@@ -4344,7 +4483,7 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
                             provingBlockHeight,
                             (!PBAAS_TESTMODE && evidence.systemID == VERUS_CHAINID));
 
-                        if (externalCurrency.IsValid() && outTx.vout[0].nValue && (UintToArith256(rawPosHash) / outTx.vout[0].nValue) > posTarget)
+                        if (externalCurrency.IsValid() && stakeValue && (UintToArith256(rawPosHash) / stakeValue) > posTarget)
                         {
                             if (LogAcceptCategory("notarization"))
                             {
@@ -4446,10 +4585,19 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
                             idAddressMap.insert(std::make_pair(oneId.GetID(), std::make_pair(oneId.minSigs, idAddrBytes)));
                         }
 
-                        if (!VerifyScript(lastStakeTx.vin[0].scriptSig,
+                        // the stake must verify on the staker's own signatures; the guard key is public (§308's rule, shared helper)
+                        CMutableTransaction prunedStakeTx(lastStakeTx);
+                        if (lastStakeTx.vin[0].prevout.n >= lastSourceTx.vout.size() ||
+                            !StakeWithoutGuardSignature(lastStakeTx, lastSourceTx.vout[lastStakeTx.vin[0].prevout.n].scriptPubKey, prunedStakeTx))
+                        {
+                            proofState = EXPECT_NOTHING;
+                            break;
+                        }
+                        const CTransaction checkStakeTx(prunedStakeTx);
+                        if (!VerifyScript(checkStakeTx.vin[0].scriptSig,
                                           lastSourceTx.vout[lastStakeTx.vin[0].prevout.n].scriptPubKey,
                                           MANDATORY_SCRIPT_VERIFY_FLAGS,
-                                          TransactionSignatureChecker(&lastStakeTx, (uint32_t)0, lastSourceTx.vout[lastStakeTx.vin[0].prevout.n].nValue, &idAddressMap),
+                                          TransactionSignatureChecker(&checkStakeTx, (uint32_t)0, lastSourceTx.vout[lastStakeTx.vin[0].prevout.n].nValue, &idAddressMap),
                                           consensusBranchId))
                         {
                             proofState = EXPECT_NOTHING;
@@ -4537,7 +4685,7 @@ CPBaaSNotarization IsValidPrimaryChainEvidence(const CCurrencyDefinition &extern
 
 // gets the last confirmed notarization for a particular currency confirmed on or before a particular height
 // do not use for heights more than 10 blocks before the tip
-std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> GetLastConfirmedNotarization(uint160 curID, uint32_t height)
+std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> GetLastConfirmedNotarization(uint160 curID, uint32_t height, bool chainOnly)
 {
     std::vector<std::pair<uint32_t, CInputDescriptor>> unspentFinalizations;
 
@@ -4551,7 +4699,49 @@ std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> GetLastConfirmedNotarization(
 
     std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> retVal({0, CUTXORef(), CPBaaSNotarization()});
 
-    unspentFinalizations = CObjectFinalization::GetUnspentConfirmedFinalizations(curID);
+    bool chainOnlyActive = chainOnly && IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height));
+    if (chainOnlyActive)
+    {
+        std::vector<CAddressUnspentDbEntry> unspentConfirmed;
+        uint160 confirmedKey = CCrossChainRPCData::GetConditionID(
+            CCrossChainRPCData::GetConditionID(curID, CObjectFinalization::ObjectFinalizationNotarizationKey()),
+            CObjectFinalization::ObjectFinalizationConfirmedKey());
+        if (!GetAddressUnspent(confirmedKey, CScript::P2IDX, unspentConfirmed))
+        {
+            return retVal;
+        }
+        bool haveBest = false;
+        std::pair<uint32_t, CInputDescriptor> best;
+        for (auto &oneUnspent : unspentConfirmed)
+        {
+            // the chainstate is authoritative: an index entry not unspent at the tip is stale. an entry above height is not
+            // skipped: the walk below follows prevNotarization back to the finalization at or below height
+            const CCoins *coins = pcoinsTip->AccessCoins(oneUnspent.first.txhash);
+            if (!coins || !coins->IsAvailable(oneUnspent.first.index))
+            {
+                continue;
+            }
+            COutPoint thisOut(oneUnspent.first.txhash, oneUnspent.first.index);
+            if (!haveBest ||
+                (uint32_t)coins->nHeight > best.first ||
+                ((uint32_t)coins->nHeight == best.first && thisOut < best.second.txIn.prevout))
+            {
+                best = std::make_pair((uint32_t)coins->nHeight,
+                                      CInputDescriptor(coins->vout[oneUnspent.first.index].scriptPubKey,
+                                                       coins->vout[oneUnspent.first.index].nValue,
+                                                       CTxIn(thisOut)));
+                haveBest = true;
+            }
+        }
+        if (haveBest)
+        {
+            unspentFinalizations.push_back(best);
+        }
+    }
+    else
+    {
+        unspentFinalizations = CObjectFinalization::GetUnspentConfirmedFinalizations(curID);
+    }
 
     if (unspentFinalizations.size())
     {
@@ -5600,6 +5790,10 @@ bool CPBaaSNotarization::CheckEntropyHashMatch(const uint256 &entropyHash,
 
     std::vector<__uint128_t> checkCommitments;
     uint256 blockTypes = commitments.GetSmallCommitments(checkCommitments);
+    if (endHeight <= startingHeight)
+    {
+        return false;
+    }
     auto commitmentRanges = CPBaaSNotarization::GetBlockCommitmentRanges(startingHeight, endHeight, entropyHash);
 
     int checkIndex = 0;
@@ -5656,7 +5850,13 @@ CPBaaSNotarization::GetBlockCommitmentRanges(uint32_t fromHeight, uint32_t toHei
     std::vector<std::pair<uint32_t, uint32_t>> retVal;
 
     int priorHeight = std::max((int)fromHeight - NUM_COMMITMENT_BLOCKS_START_OFFSET, 1);
-    int startingHeight = std::max((int)fromHeight, 1);
+
+    // heights are unsigned and the end height comes from evidence: a span that is not forward, or that does not fit
+    // the int arithmetic below, has no commitment ranges, and the callers then find no matching commitments
+    if (toHeight <= (uint32_t)priorHeight || (toHeight - (uint32_t)priorHeight) > (uint32_t)INT32_MAX)
+    {
+        return retVal;
+    }
 
     if ((toHeight - priorHeight) < numBlocksPerCommitmentRange)
     {
@@ -5996,91 +6196,6 @@ bool ProvePosBlock(uint32_t lastProofRootHeight, const CBlockIndex *pindex, CNot
     return true;
 }
 
-
-bool CPBaaSNotarization::CheckCrossNotarizationProgression(const CCurrencyDefinition &curDef, CPBaaSNotarization &priorNotarization, uint32_t newHeight, CValidationState &state) const
-{
-    // ensure that this notarization does not skip any valid notarization behind us
-    // whether or not this block alternates PoS and PoW is not checked here
-    CTransaction priorNotTx;
-    uint256 hashBlock;
-    COptCCParams priorP;
-
-    // if there is a proof root in this accepted notarization, it must be as part of an import
-    // and the proof root should match the evidence notarization reference used to prove the
-    // import.
-    if (prevNotarization.IsNull() ||
-        !myGetTransaction(prevNotarization.hash, priorNotTx, hashBlock) ||
-        hashBlock.IsNull() ||
-        !mapBlockIndex.count(hashBlock) ||
-        priorNotTx.vout.size() <= prevNotarization.n ||
-        !priorNotTx.vout[prevNotarization.n].scriptPubKey.IsPayToCryptoCondition(priorP) ||
-        !priorP.IsValid() ||
-        (priorP.evalCode != EVAL_ACCEPTEDNOTARIZATION && priorP.evalCode != EVAL_EARNEDNOTARIZATION) ||
-        priorP.vData.size() < 1 ||
-        !(priorNotarization = CPBaaSNotarization(priorP.vData[0])).IsValid() ||
-        (priorP.evalCode == EVAL_ACCEPTEDNOTARIZATION &&
-            !priorNotarization.IsBlockOneNotarization() &&
-            !priorNotarization.IsDefinitionNotarization()) ||
-        (hashPrevCrossNotarization.IsNull() && !curDef.IsGateway()))
-    {
-        return state.Error("Invalid prior for earned notarization");
-    }
-
-    std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> lastConfirmedNotarization = GetLastConfirmedNotarization(currencyID, newHeight - 1);
-
-    if (!std::get<0>(lastConfirmedNotarization))
-    {
-        return state.Error("Cannot get last confirmed notarization");
-    }
-
-    CObjectFinalization confirmedOf(CObjectFinalization::VERSION_INVALID);
-    CAddressIndexDbEntry localConfirmedIndex;
-
-    uint160 notarizationIdxKey = CCrossChainRPCData::GetConditionID(currencyID,
-                                                                    CPBaaSNotarization::EarnedNotarizationKey(),
-                                                                    hashPrevCrossNotarization);
-
-    CObjectFinalization lastConfirmedF;
-    CAddressIndexDbEntry lastConfirmedAddressIndexKey;
-
-    // if we can't find the prev cross on this chain, it means that when this was made, we were
-    // not notarized on the notary chain yet. That means our latest known last confirmed as of this
-    // notarization was the block 1 notarization
-    bool foundLocalCrossConfirmed =
-        CPBaaSNotarization::FindFinalizedIndexByVDXFKey(notarizationIdxKey, lastConfirmedF, lastConfirmedAddressIndexKey);
-
-    // confirm that we're never backsliding, and once one is found, they must move forward
-    notarizationIdxKey = CCrossChainRPCData::GetConditionID(priorNotarization.currencyID,
-                                                            CPBaaSNotarization::EarnedNotarizationKey(),
-                                                            priorNotarization.hashPrevCrossNotarization);
-
-    CObjectFinalization priorLastConfirmedF;
-    CAddressIndexDbEntry priorLastConfirmedAddressIndexKey;
-
-    bool foundPriorLocalCrossConfirmed =
-        CPBaaSNotarization::FindFinalizedIndexByVDXFKey(notarizationIdxKey, priorLastConfirmedF, priorLastConfirmedAddressIndexKey);
-
-    // ensure that we can always find one after the first and that we have not moved backwards in the one we find
-    // any cross confirmed notarization also must have first been confirmed on this chain, so verify that as well
-    if (foundPriorLocalCrossConfirmed &&
-        (!foundLocalCrossConfirmed ||
-            lastConfirmedAddressIndexKey.first.blockHeight < priorLastConfirmedAddressIndexKey.first.blockHeight))
-    {
-        if (LogAcceptCategory("notarization"))
-        {
-            // the last confirmed notarization on this chain, which must be either the same or more recent on this
-            // chain than any notarization we agree with on the alternate chain, refers to an older prior finalization
-            // output than the one we are about to confirm on our notary chain
-            LogPrintf("%s: Last confirmed notarization points to an older finalization\nlastconfirmedcrossfinalization: %s\nnewconfirmedcrossfinalization: %s\n\n",
-                        __func__,
-                        CUTXORef(priorLastConfirmedAddressIndexKey.first.txhash, priorLastConfirmedAddressIndexKey.first.index).ToString().c_str(),
-                        CUTXORef(lastConfirmedAddressIndexKey.first.txhash, lastConfirmedAddressIndexKey.first.index).ToString().c_str());
-        }
-        return state.Error("Invalid progression of prior cross-notarization hash");
-    }
-    return true;
-}
-
 // create a notarization that is validated as part of the block, statistically benefiting the miner or staker if the
 // cross notarization is valid
 bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalSystem,
@@ -6113,6 +6228,11 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
              ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisablePBaaSCrossChainKey())))
         {
             return state.Error(errorPrefix + "cross-chain functions temporarily disabled for security alert by notification oracle " + PBAAS_DEFAULT_NOTIFICATION_ORACLE);
+        }
+
+        if (ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisableEarnedNotarizationKey()))
+        {
+            return state.Error("Earned notarizations temporarily disabled");
         }
 
         // we can only create an earned notarization for a notary chain, so there must be a notary chain and a network connection to it
@@ -6318,11 +6438,34 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
             }
             if (isValid)
             {
-                CPBaaSNotarization localPriorNotarization;
-                if (i &&
-                    !crosschainCND.vtx[i].second.CheckCrossNotarizationProgression(systemDef, localPriorNotarization, height + 1, state))
+                if (!IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height)))
                 {
-                    isValid = false;
+                    // before the window, keep referencing the root's last confirmed entry and nothing else
+                    isValid = i == 0;
+                }
+                else
+                {
+                    // mirror the precheck: the entry we reference must exist here as an earned notarization and must not be
+                    // older on this chain than the entry referenced by our last confirmed notarization
+                    CPBaaSNotarization candidate = crosschainCND.vtx[i].second;
+                    CObjectFinalization candidateOf, floorOf;
+                    CAddressIndexDbEntry candidateIdx, floorIdx;
+                    CNativeHashWriter hw;
+                    bool candidateFound = candidate.SetMirror(false) &&
+                                          (hw << candidate, true) &&
+                                          CPBaaSNotarization::FindFinalizedIndexByVDXFKey(
+                                              CCrossChainRPCData::GetConditionID(SystemID, CPBaaSNotarization::EarnedNotarizationKey(), hw.GetHash()),
+                                              candidateOf, candidateIdx);
+                    std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> lastConfirmed = GetLastConfirmedNotarization(SystemID, height);
+                    bool floorFound = std::get<0>(lastConfirmed) &&
+                                      CPBaaSNotarization::FindFinalizedIndexByVDXFKey(
+                                          CCrossChainRPCData::GetConditionID(SystemID, CPBaaSNotarization::EarnedNotarizationKey(),
+                                                                             std::get<2>(lastConfirmed).hashPrevCrossNotarization),
+                                          floorOf, floorIdx);
+                    if (floorFound && (!candidateFound || candidateIdx.first.blockHeight < floorIdx.first.blockHeight))
+                    {
+                        isValid = false;
+                    }
                 }
             }
             if (!isValid)
@@ -6500,7 +6643,8 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
                                         cnd.vtx[unchallengedForks[forkToChallenge][k]].second.proofRoots[SystemID])
                                     {
                                         unchallengedForks[forkToChallenge].erase(unchallengedForks[forkToChallenge].begin() + challengeNum, unchallengedForks[forkToChallenge].end());
-                                        continue;
+                                        moveToNext = true;
+                                        break;
                                     }
                                     // TODO: POST HARDENING - right now, we actually don't break down ranges to a lower level of
                                     // granularity, based on checkpoints, so until we do, just consider this one covered and move
@@ -6593,7 +6737,8 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
                                         cnd.vtx[unchallengedForks[forkToChallenge][k]].second.proofRoots[SystemID])
                                     {
                                         unchallengedForks[forkToChallenge].erase(unchallengedForks[forkToChallenge].begin() + challengeNum, unchallengedForks[forkToChallenge].end());
-                                        continue;
+                                        moveToNext = true;
+                                        break;
                                     }
                                     // TODO: POST HARDENING - right now, we actually don't break down ranges to a lower level of
                                     // granularity, based on checkpoints, so until we do, just consider this one covered and move
@@ -6713,7 +6858,8 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
                                         crosschainCND.vtx[unchallengedForks[forkToChallenge][k]].second.proofRoots[SystemID])
                                     {
                                         unchallengedForks[forkToChallenge].erase(unchallengedForks[forkToChallenge].begin() + challengeNum, unchallengedForks[forkToChallenge].end());
-                                        continue;
+                                        moveToNext = true;
+                                        break;
                                     }
                                     // TODO: POST HARDENING - right now, we actually don't break down ranges to a lower level of
                                     // granularity, based on checkpoints, so until we do, just consider this one covered and move
@@ -6830,7 +6976,8 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
                                         crosschainCND.vtx[unchallengedForks[forkToChallenge][k]].second.proofRoots[SystemID])
                                     {
                                         unchallengedForks[forkToChallenge].erase(unchallengedForks[forkToChallenge].begin() + challengeNum, unchallengedForks[forkToChallenge].end());
-                                        continue;
+                                        moveToNext = true;
+                                        break;
                                     }
                                     // TODO: POST HARDENING - right now, we actually don't break down ranges to a lower level of
                                     // granularity, based on checkpoints, so until we do, just consider this one covered and move
@@ -6912,9 +7059,14 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
                     UniValue challengeResult;
                     params = UniValue(UniValue::VARR);
                     params.push_back(submitParams);
+                    CTxDestination proposerDest = TransferDestinationToDestination(Proposer);
+                    if (proposerDest.which() != COptCCParams::ADDRTYPE_INVALID)
+                    {
+                        params.push_back(EncodeDestination(proposerDest));
+                    }
                     try
                     {
-                        challengeResult = find_value(RPCCallRoot("submitchallenges", params), "result");
+                        challengeResult = find_value(RPCCallRoot("submitchallenges", params, 60), "result");
                     } catch (const exception &e)
                     {
                         challengeResult = NullUniValue;
@@ -6953,6 +7105,7 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
     // if last confirmed is valid, we can't select a later height for our notaryIdx than that or last stable
     uint32_t earliestHeight = lastConfirmedProofRoot.IsValid() ? lastConfirmedProofRoot.rootHeight : lastStableProofRoot.rootHeight;
     if (lastConfirmedProofRoot.IsValid() &&
+        prunedCND.forks[prunedCND.bestChain].size() >= 2 &&
         prunedCND.vtx[notaryIdx].second.proofRoots[SystemID].rootHeight > earliestHeight)
     {
         // we need to go backwards in the best chain fork to a height as early or earlier
@@ -6986,6 +7139,87 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
             continue;
         }
         break;
+    }
+
+    // the precheck treats every unspent notarization output of this currency above our prior's root height as a challenger,
+    // whether or not a pending finalization makes it visible in cnd, and judges our evidence against the first one it finds;
+    // mirror its scan and head our challenge proof with that output, so the proofs we request answer it
+    if (externalSystem.chainDefinition.IsPBaaSChain())
+    {
+        const CPBaaSNotarization &priorNotarization = cnd.vtx[notaryIdx].second;
+        int64_t priorHeight = priorNotarization.proofRoots.count(ASSETCHAINS_CHAINID) ?
+                                priorNotarization.proofRoots.find(ASSETCHAINS_CHAINID)->second.rootHeight :
+                                0;
+        std::vector<CAddressIndexDbEntry> addresses;
+        if (GetAddressIndex(CCrossChainRPCData::GetConditionID(SystemID, CPBaaSNotarization::NotaryNotarizationKey()),
+                            CScript::P2IDX,
+                            addresses,
+                            priorHeight + 1,
+                            height) &&
+            addresses.size())
+        {
+            std::set<CUTXORef> spentEntries;
+            for (auto &oneOutput : addresses)
+            {
+                if (oneOutput.first.spending)
+                {
+                    CTransaction spendingTx;
+                    uint256 spendingBlockHash;
+                    if (!myGetTransaction(oneOutput.first.txhash, spendingTx, spendingBlockHash) ||
+                        spendingTx.vin.size() <= oneOutput.first.index)
+                    {
+                        return state.Error(errorPrefix + "cannot read notarization index");
+                    }
+                    spentEntries.insert(spendingTx.vin[oneOutput.first.index].prevout);
+                }
+            }
+            for (auto &oneOutput : addresses)
+            {
+                CUTXORef thisOutput(oneOutput.first.txhash, oneOutput.first.index);
+                if (oneOutput.first.spending ||
+                    spentEntries.count(thisOutput) ||
+                    thisOutput == cnd.vtx[notaryIdx].first)
+                {
+                    continue;
+                }
+                CTransaction oneNotarizationTx;
+                uint256 oneBlockHash;
+                CPBaaSNotarization oneNotarization;
+                if (!myGetTransaction(oneOutput.first.txhash, oneNotarizationTx, oneBlockHash) ||
+                    oneNotarizationTx.vout.size() <= oneOutput.first.index ||
+                    !(oneNotarization = CPBaaSNotarization(oneNotarizationTx.vout[oneOutput.first.index].scriptPubKey)).IsValid() ||
+                    oneNotarization.currencyID != SystemID)
+                {
+                    return state.Error(errorPrefix + "cannot read notarization index");
+                }
+                if (!oneNotarization.IsBlockOneNotarization() &&
+                    !oneNotarization.IsDefinitionNotarization() &&
+                    spentEntries.count(oneNotarization.prevNotarization))
+                {
+                    spentEntries.insert(thisOutput);
+                    continue;
+                }
+                // this is the challenger the precheck will judge us against; it heads the challenge proof, the fork
+                // challenges we already collected follow it
+                if (oneNotarization.proofRoots.count(SystemID))
+                {
+                    UniValue firstChallenge(UniValue::VOBJ);
+                    firstChallenge.pushKV("txout", thisOutput.ToUniValue());
+                    firstChallenge.pushKV("proofroot", oneNotarization.proofRoots[SystemID].ToUniValue());
+                    UniValue reordered(UniValue::VARR);
+                    reordered.push_back(firstChallenge);
+                    for (int i = 0; i < challengeRoots.size(); i++)
+                    {
+                        if (CUTXORef(find_value(challengeRoots[i], "txout")) != thisOutput)
+                        {
+                            reordered.push_back(challengeRoots[i]);
+                        }
+                    }
+                    challengeRoots = reordered;
+                }
+                break;
+            }
+        }
     }
 
     // if we have challenge requests, get them to either submit rejections or add to our notarization, if it challenges
@@ -7088,6 +7322,11 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
             LogPrint("notarization", "Submitting skip challenges to local chain %s\n", skipChallenges.write(1,2).c_str());
             params = UniValue(UniValue::VARR);
             params.push_back(skipChallenges);
+            CTxDestination proposerDest = TransferDestinationToDestination(Proposer);
+            if (proposerDest.which() != COptCCParams::ADDRTYPE_INVALID)
+            {
+                params.push_back(EncodeDestination(proposerDest));
+            }
             try
             {
                 UniValue submitchallenges(const UniValue& params, bool fHelp);
@@ -7359,10 +7598,10 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
         if (!gatewayConverterID.IsNull())
         {
             // get the gateway converter currency from the gateway definition
-            CChainNotarizationData gatewayCND;
-            if (GetNotarizationData(gatewayConverterID, gatewayCND) && gatewayCND.vtx.size())
+            CCoinbaseCurrencyState gatewayCurState;
+            if ((gatewayCurState = ConnectedChains.GetCurrencyState(gatewayConverterID, height, false)).IsValid())
             {
-                notarization.currencyStates[gatewayConverterID] = gatewayCND.vtx[gatewayCND.lastConfirmed].second.currencyState;
+                notarization.currencyStates[gatewayConverterID] = gatewayCurState;
             }
         }
 
@@ -7474,7 +7713,7 @@ std::vector<std::pair<uint32_t, CInputDescriptor>> CObjectFinalization::GetUnspe
         ObjectFinalizationPendingKey());
 
     std::vector<std::pair<CInputDescriptor, uint32_t>> outputs;
-    if (ConnectedChains.GetUnspentByIndex(indexKey, outputs))
+    if (ConnectedChains.GetUnspentByIndex(indexKey, outputs, false))
     {
         for (auto &oneOutput : outputs)
         {
@@ -7772,7 +8011,11 @@ int CChainNotarizationData::BestConfirmedNotarization(const CCurrencyDefinition 
                                                       uint32_t lastConfirmedHeight,
                                                       const std::vector<std::pair<CTransaction, uint256>> &txAndBlockVec) const
 {
-    int maxDepth = ((lastConfirmedHeight / notarizingSystem.blockNotarizationModulo) + 1) * notarizingSystem.blockNotarizationModulo;
+    int adjustedModulo = CPBaaSNotarization::GetAdjustedNotarizationModulo(notarizingSystem.blockNotarizationModulo,
+                                                                            lastConfirmedHeight,
+                                                                            height,
+                                                                            forks[bestChain].size());
+    int maxDepth = ((lastConfirmedHeight / adjustedModulo) + 1) * adjustedModulo;
 
     BlockMap::iterator blockIt;
     if (!vtx.size() ||
@@ -7808,15 +8051,24 @@ int CChainNotarizationData::BestConfirmedNotarization(const CCurrencyDefinition 
                 LogPrintf("%s: invalid best notarization for: %s\n", __func__, ConnectedChains.GetFriendlyCurrencyName(currencyID).c_str());
                 return -1;
             }
+            std::set<int> forkMembers;
+            for (auto &oneFork : forks)
+            {
+                forkMembers.insert(oneFork.begin(), oneFork.end());
+            }
             for (nIdx = *forks[bestChain].rbegin() + 1; nIdx < vtx.size(); nIdx++)
             {
+                if (!forkMembers.count(nIdx))
+                {
+                    continue;
+                }
                 auto checkIt = vtx[nIdx].second.proofRoots.find(currencyID);
                 if (checkIt == vtx[nIdx].second.proofRoots.end())
                 {
                     continue;
                 }
                 if (CChainPower::ExpandCompactPower(checkIt->second.compactPower) >
-                      CChainPower::ExpandCompactPower(curIt->second.compactPower))
+                    CChainPower::ExpandCompactPower(curIt->second.compactPower))
                 {
                     break;
                 }
@@ -7894,7 +8146,7 @@ int CChainNotarizationData::BestConfirmedNotarization(const CCurrencyDefinition 
         // TODO AUTONOTARIZATION: reenable full autonotarization after review and confirmation of security without witnesses
         else if (forks.size() &&
                  (forks[0].size() >= std::max(minNotaryConfirms, 1) ||
-                  IsAfterBridgeCleanupWindowStarts(chainActive.LastTip()->nTime) ||
+                  IsAfterBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height)) ||
                   ConnectedChains.ThisChain().notarizationProtocol != CCurrencyDefinition::NOTARIZATION_AUTO))
         {
             bestFork = forks[0];
@@ -8196,12 +8448,6 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
     // as an accepted notarization to the other chain to confirm the last pending and become a pending notarization.
     //
 
-    // if there's no hope even for signed confirmation, we're done
-    if (confirmIfSigned == -1)
-    {
-        return state.Error("insufficient validator confirmations");
-    }
-
     // assume the bestchain algorithm does better than we would here. if we don't agree,
     // we may challenge in other places, but we won't be confirming
     std::vector<int> allRoots = std::vector<int>(cnd.vtx.size());
@@ -8303,9 +8549,51 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
     UniValue rawProofRootArr = find_value(result, "validindexes");
     UniValue proofRootArr(UniValue::VARR);
 
+    // choose the fork with the longest notary-validated prefix; power only breaks ties via the existing order
+    std::set<int> validSet;
+    for (int i = 0; i < rawProofRootArr.size(); i++)
+    {
+        int idx = uni_get_int(rawProofRootArr[i], -1);
+        if (idx >= 0)
+        {
+            validSet.insert(idx + uniIdxOffset);
+        }
+    }
+    int bestValidLen = 0;
+    for (auto oneIdx : cnd.forks[cnd.bestChain])
+    {
+        if (oneIdx < uniIdxOffset || validSet.count(oneIdx))
+        {
+            bestValidLen++;
+        }
+        else
+        {
+            break;
+        }
+    }
+    for (int f = 0; f < cnd.forks.size(); f++)
+    {
+        int validLen = 0;
+        for (auto oneIdx : cnd.forks[f])
+        {
+            if (oneIdx < uniIdxOffset || validSet.count(oneIdx))
+            {
+                validLen++;
+            }
+            else
+            {
+                break;
+            }
+        }
+        if (validLen > bestValidLen)
+        {
+            bestValidLen = validLen;
+            cnd.bestChain = f;
+        }
+    }
+
     // if not all of the proof roots we have are valid, enter a rejection signature
     // if we have ever signed for one that we believe is not valid, we need to revoke
-
     std::set<int> disagreements;
     std::vector<int> bestFork = cnd.forks[cnd.bestChain];
     int bestForkIdx = 0;
@@ -8341,6 +8629,8 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
         // if we skip over one in the best fork, we assume none in the best fork will be valid after that
         // keep looping to erase valid entries from disagreements
     }
+
+    std::set<COutPoint> inputSet;
 
     // for every disagreement, we need to check to ensure that we haven't signed it already
     // and also sign to reject. if we have signed it, we need to revoke our ID, if we are configured to do that
@@ -8403,6 +8693,104 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                                                                                         &notarySetRejects,
                                                                                                         &notarySetConfirms);
 
+            if (confirmationResult == CNotaryEvidence::EStates::STATE_REJECTED)
+            {
+                CObjectFinalization rejectOf(CObjectFinalization::FINALIZE_NOTARIZATION, SystemID,
+                                            cnd.vtx[oneD].first.hash, cnd.vtx[oneD].first.n, height);
+
+                rejectOf.SetRejected();
+
+                // spend the pending finalization(s) of the rejected entry
+                for (auto &oneInput : spendsToClose[oneD])
+                {
+                    if (!inputSet.count(oneInput.txIn.prevout))
+                    {
+                        inputSet.insert(oneInput.txIn.prevout);
+                        COptCCParams checkP;
+                        if (!IsScriptTooLargeToSpend(oneInput.scriptPubKey) &&
+                            oneInput.scriptPubKey.IsPayToCryptoCondition(checkP) &&
+                            checkP.IsValid() &&
+                            checkP.evalCode != EVAL_NOTARY_EVIDENCE)
+                        {
+                            txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                        }
+                    }
+                    else if (LogAcceptCategory("notarization") && LogAcceptCategory("verbose"))
+                    {
+                        printf("%s: skipping duplicate input: %s\n", __func__, oneInput.txIn.prevout.ToString().c_str());
+                        LogPrintf("%s: skipping duplicate input: %s\n", __func__, oneInput.txIn.prevout.ToString().c_str());
+                    }
+                }
+
+                // close every pending descendant of the rejected entry too, so the lineage leaves the fork set and the
+                // consensus scans together; earned notarization outputs may be spent by any tx carrying a finalization
+                // for the currency, pending finalizations (accepted side) may not, so only the former are added here
+                for (auto &oneFork : cnd.forks)
+                {
+                    auto forkIt = std::find(oneFork.begin(), oneFork.end(), oneD);
+                    if (forkIt == oneFork.end())
+                    {
+                        continue;
+                    }
+                    for (++forkIt; forkIt != oneFork.end(); ++forkIt)
+                    {
+                        for (auto &oneInput : spendsToClose[*forkIt])
+                        {
+                            COptCCParams checkP;
+                            if (!inputSet.count(oneInput.txIn.prevout) &&
+                                !IsScriptTooLargeToSpend(oneInput.scriptPubKey) &&
+                                oneInput.scriptPubKey.IsPayToCryptoCondition(checkP) &&
+                                checkP.IsValid() &&
+                                checkP.evalCode == EVAL_EARNEDNOTARIZATION)
+                            {
+                                inputSet.insert(oneInput.txIn.prevout);
+                                txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                            }
+                        }
+                    }
+                }
+
+                // carry the mined signatures as this finalization's evidence, split if too large
+                cp = CCinit(&CC, EVAL_NOTARY_EVIDENCE);
+                dests = std::vector<CTxDestination>({CPubKey(ParseHex(CC.CChexstr))});
+                std::vector<CTxOut> rejectEvidenceOutputs;
+                CScript sigScript = MakeMofNCCScript(CConditionObj<CNotaryEvidence>(EVAL_NOTARY_EVIDENCE, dests, 1, &signatureEvidence));
+                if (sigScript.size() >= CScript::MAX_SCRIPT_ELEMENT_SIZE)
+                {
+                    CNotaryEvidence emptyEvidence;
+                    int baseOverhead = MakeMofNCCScript(CConditionObj<CNotaryEvidence>(EVAL_NOTARY_EVIDENCE, dests, 1, &emptyEvidence)).size() + 128;
+                    auto chunks = signatureEvidence.BreakApart(CScript::MAX_SCRIPT_ELEMENT_SIZE - baseOverhead);
+                    if (!chunks.size())
+                    {
+                        LogPrintf("%s: failed to package rejection evidence for notarization of system %s\n", __func__, EncodeDestination(CIdentityID(cnd.vtx[0].second.currencyID)).c_str());
+                        return state.Error(errorPrefix + "failed to package evidence for notarization");
+                    }
+                    for (auto &oneProof : chunks)
+                    {
+                        rejectEvidenceOutputs.push_back(CTxOut(CNotaryEvidence::DEFAULT_OUTPUT_VALUE, MakeMofNCCScript(CConditionObj<CNotaryEvidence>(EVAL_NOTARY_EVIDENCE, dests, 1, &oneProof))));
+                    }
+                }
+                else
+                {
+                    rejectEvidenceOutputs.push_back(CTxOut(CNotaryEvidence::DEFAULT_OUTPUT_VALUE, sigScript));
+                }
+
+                // record every evidence index before the finalization is serialized: finalization at N, evidence at N+1..N+k
+                rejectOf.evidenceOutputs.clear();
+                for (int k = 1; k <= rejectEvidenceOutputs.size(); k++)
+                {
+                    rejectOf.evidenceOutputs.push_back(txBuilder.mtx.vout.size() + k);
+                }
+                cp = CCinit(&CC, EVAL_FINALIZE_NOTARIZATION);
+                dests = std::vector<CTxDestination>({CPubKey(ParseHex(CC.CChexstr))});
+                txBuilder.AddTransparentOutput(MakeMofNCCScript(CConditionObj<CObjectFinalization>(EVAL_FINALIZE_NOTARIZATION, dests, 1, &rejectOf)), 0);
+                for (auto &oneOut : rejectEvidenceOutputs)
+                {
+                    txBuilder.AddTransparentOutput(oneOut.scriptPubKey, oneOut.nValue);
+                }
+                continue;
+            }
+
             // see if it is signed by either a notary we control or the one
             // we should revoke on disagreement, whether or not it is rejected
 
@@ -8435,7 +8823,30 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                             {
                                 ConnectedChains.SetRevokeID(oneID);
                             }
-                            if (notarySetRejects.count(oneID))
+
+                            bool alreadyRejected = false;
+                            std::set<uint32_t> myRejectHeights;
+                            for (auto &oneSigBlock : signatureEvidence.GetNotarySignatures())
+                            {
+                                auto sigIt = oneSigBlock.signatures.find(oneID);
+                                if (oneSigBlock.IsRejected() && sigIt != oneSigBlock.signatures.end())
+                                {
+                                    myRejectHeights.insert(sigIt->second.blockHeight);
+                                }
+                            }
+                            for (auto oneHeight : myRejectHeights)
+                            {
+                                std::map<CIdentityID, CIdentitySignature> rejectsAtHeight;
+                                signatureEvidence.CheckSignatureConfirmation(objHash, hashType, notarySet, minimumNotariesConfirm,
+                                                                             oneHeight, nullptr, &rejectsAtHeight, nullptr);
+                                if (rejectsAtHeight.count(oneID))
+                                {
+                                    alreadyRejected = true;
+                                    break;
+                                }
+                            }
+
+                            if (alreadyRejected)
                             {
                                 // if we already rejected it, nothing to do
                                 continue;
@@ -8563,12 +8974,22 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
         return state.Error("stale-block");
     }
 
+    if (txBuilder.mtx.vout.size())
+    {
+        txBuilders.push_back(txBuilder);
+        txBuilder = TransactionBuilder(Params().GetConsensus(), nHeight, pWallet);
+    }
+    auto failUnlessQueued = [&](const std::string &err)
+    {
+        return txBuilders.size() ? true : state.Error(err);
+    };
+
     // if the most recent valid earned notarization is prior to the eligible height,
     // we cannot finalize until a more recent one is mined
 
     if (!proofRootArr.isArray() || !proofRootArr.size())
     {
-        return state.Error("no-valid-unconfirmed");
+        return failUnlessQueued("no-valid-unconfirmed");
     }
 
     bool retVal = false;
@@ -8603,31 +9024,44 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
     }
 
     CChainNotarizationData prunedData = cnd;
-    if (verifiedSize < bestFork.size())
+
+    // prune every fork to its validated prefix, not only bestChain, so pruned entries cannot block below
+    for (auto &oneFork : prunedData.forks)
+    {
+        int validLen = 0;
+        for (auto oneIdx : oneFork)
+        {
+            if (oneIdx < uniIdxOffset || validSet.count(oneIdx)) validLen++; else break;
+        }
+        oneFork.resize(validLen);
+    }
+
+    bool bestForkPruned = verifiedSize < bestFork.size();
+    if (bestForkPruned)
     {
         bestFork.resize(verifiedSize);
         prunedData.forks[prunedData.bestChain].resize(verifiedSize);
+    }
 
-        confirmIfSigned =
-        prunedData.BestConfirmedNotarization(ConnectedChains.ThisChain(),
-                                             CPBaaSNotarization::MIN_EARNED_FOR_SIGNED - 1,
-                                             CPBaaSNotarization::MinBlocksToSignedNotarization(ConnectedChains.ThisChain().blockNotarizationModulo),
-                                             nHeight,
-                                             confirmedNotarizationHeight,
-                                             txes);
+    confirmIfSigned =
+    prunedData.BestConfirmedNotarization(ConnectedChains.ThisChain(),
+                                            CPBaaSNotarization::MIN_EARNED_FOR_SIGNED - 1,
+                                            CPBaaSNotarization::MinBlocksToSignedNotarization(ConnectedChains.ThisChain().blockNotarizationModulo),
+                                            nHeight,
+                                            confirmedNotarizationHeight,
+                                            txes);
 
-        confirmIfAuto =
-        prunedData.BestConfirmedNotarization(ConnectedChains.ThisChain(),
-                                             CPBaaSNotarization::MIN_EARNED_FOR_AUTO - 1,
-                                             CPBaaSNotarization::MinBlocksToAutoNotarization(ConnectedChains.ThisChain().blockNotarizationModulo),
-                                             nHeight,
-                                             confirmedNotarizationHeight,
-                                             txes);
+    confirmIfAuto =
+    prunedData.BestConfirmedNotarization(ConnectedChains.ThisChain(),
+                                            CPBaaSNotarization::MIN_EARNED_FOR_AUTO - 1,
+                                            CPBaaSNotarization::MinBlocksToAutoNotarization(ConnectedChains.ThisChain().blockNotarizationModulo),
+                                            nHeight,
+                                            confirmedNotarizationHeight,
+                                            txes);
 
-        if (!pNotaryCurrency->IsPBaaSChain() || confirmIfSigned == -1)
-        {
-            return state.Error("insufficient validator confirmations after pruning disagreements");
-        }
+    if ((bestForkPruned && !pNotaryCurrency->IsPBaaSChain()) || confirmIfSigned == -1)
+    {
+        return txBuilders.size() ? true : state.Error("insufficient validator confirmations after pruning disagreements");
     }
 
     // we can now confirm either confirmIfSigned or confirmIfAuto
@@ -8691,7 +9125,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                     checkOf.currencyID == SystemID &&
                     checkOf.IsConfirmed())
                 {
-                    return state.Error("notarization confirmed in mempool");
+                    return failUnlessQueued("notarization confirmed in mempool");
                 }
             }
         }
@@ -8699,7 +9133,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
         if (!cnd.CorrelatedFinalizationSpends(txes, spendsToClose, extraSpends, &evidenceVec) ||
             !cnd.CalculateConfirmation(idx, confirmedOutputNums, invalidatedOutputNums))
         {
-            return state.Error("invalid-correlated-spends");
+            return failUnlessQueued("invalid-correlated-spends");
         }
 
         if (LogAcceptCategory("notarization"))
@@ -8744,7 +9178,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
               p.IsValid() &&
               p.evalCode != EVAL_NONE))
         {
-            return state.Error(errorPrefix + "invalid output for notarization");
+            return failUnlessQueued(errorPrefix + "invalid output for notarization");
         }
 
         CNativeHashWriter hw(hashType);
@@ -8854,7 +9288,10 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                                                                                   &decisionHeight,
                                                                                                   &notarySetRejects,
                                                                                                   &notarySetConfirms);
-                                if (confirmationResult == CNotaryEvidence::EStates::STATE_CONFIRMED)
+                                // for an ETH-notarized system keep signing past quorum: the bridgekeeper drops witnesses the contract
+                                // has revoked and must still hold a quorum of the rest; verusd has no view of that revocation here
+                                if (confirmationResult == CNotaryEvidence::EStates::STATE_CONFIRMED &&
+                                    externalSystem.chainDefinition.proofProtocol != CCurrencyDefinition::PROOF_ETHNOTARIZATION)
                                 {
                                     break;
                                 }
@@ -8862,7 +9299,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                         }
                         else
                         {
-                            return state.Error(errorPrefix + "invalid identity signature");
+                            return failUnlessQueued(errorPrefix + "invalid identity signature");
                         }
                     }
                 }
@@ -8907,7 +9344,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                 if (!mergedVec.size())
                 {
                     LogPrintf("%s: failed to package evidence for notarization of system %s\n", __func__, EncodeDestination(CIdentityID(cnd.vtx[0].second.currencyID)).c_str());
-                    return state.Error(errorPrefix + "failed to package evidence for notarization");
+                    return failUnlessQueued(errorPrefix + "failed to package evidence for notarization");
                 }
                 for (auto &oneProof : mergedVec)
                 {
@@ -8924,9 +9361,12 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
         // if we have enough to finalize, do so as a combination of pre-existing evidence and this
         if (confirmationResult == CNotaryEvidence::EStates::STATE_CONFIRMED)
         {
-            std::set<COutPoint> inputSet;
-            std::vector<CInputDescriptor> nonEvidenceSpends;
-            std::vector<CInputDescriptor> notarizationSpends;
+            // a confirmation need not spend every pending of the notarization it closes, and must not try to: a flood of
+            // unsigned or copied pendings would make this transaction unbuildable. Spend the pendings whose verified
+            // signatures add a notary not yet covered, then a bounded number of others; the rest are strays for later
+            static const int MAX_OTHER_PENDING_SPENDS = 64;
+            std::set<CIdentityID> coveredSigners;
+            std::vector<CInputDescriptor> signedPendings, otherPendings, nonEvidenceSpends, notarizationSpends;
 
             for (auto &oneInput : spendsToClose[idx])
             {
@@ -8943,7 +9383,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                         tPOF.output == of.output &&
                         tPOF.IsConfirmed())
                     {
-                        return state.Error(errorPrefix + "target notarization already confirmed");
+                        return failUnlessQueued(errorPrefix + "target notarization already confirmed");
                     }
                     if (inputSet.count(oneInput.txIn.prevout))
                     {
@@ -8954,9 +9394,33 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                         }
                         continue;
                     }
-                    of.evidenceInputs.push_back(txBuilder.mtx.vin.size());
-                    inputSet.insert(oneInput.txIn.prevout);
-                    txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+
+                    // does this pending's verified evidence add a notary we do not yet have?
+                    bool addsSigner = false;
+                    CTransaction pendingTx;
+                    uint256 pendingBlkHash;
+                    CValidationState evidenceState;
+                    if (tPOF.IsValid() && myGetTransaction(oneInput.txIn.prevout.hash, pendingTx, pendingBlkHash))
+                    {
+                        for (auto &oneEItem : tPOF.GetFinalizationEvidence(pendingTx, oneInput.txIn.prevout.n, evidenceState))
+                        {
+                            std::map<CIdentityID, CIdentitySignature> rejects, confirms;
+                            if (oneEItem.second.GetNotarySignatures().size() &&
+                                oneEItem.second.CheckSignatureConfirmation(objHash, hashType, notarySet, minimumNotariesConfirm, signingHeight,
+                                                                           nullptr, &rejects, &confirms) != CNotaryEvidence::EStates::STATE_INVALID)
+                            {
+                                for (auto &oneSig : confirms)
+                                {
+                                    addsSigner = coveredSigners.insert(oneSig.first).second || addsSigner;
+                                }
+                                for (auto &oneSig : rejects)
+                                {
+                                    addsSigner = coveredSigners.insert(oneSig.first).second || addsSigner;
+                                }
+                            }
+                        }
+                    }
+                    (addsSigner ? signedPendings : otherPendings).push_back(oneInput);
                 }
                 else if (tP.IsValid() &&
                          (tP.evalCode == EVAL_EARNEDNOTARIZATION ||
@@ -8969,12 +9433,56 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                     nonEvidenceSpends.push_back(oneInput);
                 }
             }
+
+            int otherPendingSpends = 0;
+            for (auto &oneInput : signedPendings)
+            {
+                if (inputSet.count(oneInput.txIn.prevout))
+                {
+                    continue;
+                }
+                of.evidenceInputs.push_back(txBuilder.mtx.vin.size());
+                inputSet.insert(oneInput.txIn.prevout);
+                txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+            }
+            for (auto &oneInput : otherPendings)
+            {
+                if (inputSet.count(oneInput.txIn.prevout))
+                {
+                    continue;
+                }
+                if (otherPendingSpends++ >= MAX_OTHER_PENDING_SPENDS)
+                {
+                    break;
+                }
+                of.evidenceInputs.push_back(txBuilder.mtx.vin.size());
+                inputSet.insert(oneInput.txIn.prevout);
+                txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+            }
             for (auto &oneInput : notarizationSpends)
             {
                 if (!inputSet.count(oneInput.txIn.prevout) && !IsScriptTooLargeToSpend(oneInput.scriptPubKey))
                 {
                     inputSet.insert(oneInput.txIn.prevout);
                     txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                }
+            }
+            // strays: pending finalizations and evidence of the notarizations being closed that this confirmation does not
+            // otherwise spend are swept in, so they stop counting against the pending cap and the per-tip lookup; bounded
+            // per transaction, the rest wait for the next confirmation
+            static const int MAX_STRAY_SPENDS_PER_CONFIRMATION = 64;
+            int straySpends = 0;
+            for (auto &oneInput : extraSpends)
+            {
+                if (straySpends >= MAX_STRAY_SPENDS_PER_CONFIRMATION)
+                {
+                    break;
+                }
+                if (!inputSet.count(oneInput.txIn.prevout) && !IsScriptTooLargeToSpend(oneInput.scriptPubKey))
+                {
+                    inputSet.insert(oneInput.txIn.prevout);
+                    txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                    straySpends++;
                 }
             }
 
@@ -9069,6 +9577,8 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                                 cnd.vtx[oneConfirmedIdx].first.n,
                                                 height);
 
+                        oneConfirmedFinalization.evidenceInputs = evidenceInputs;
+
                         cp = CCinit(&CC, EVAL_FINALIZE_NOTARIZATION);
                         dests = std::vector<CTxDestination>({CPubKey(ParseHex(CC.CChexstr))});
 
@@ -9086,6 +9596,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
 
                 auto newTxBuilder = TransactionBuilder(Params().GetConsensus(), nHeight, pWallet);
                 TransactionBuilder &oneInvalidatedBuilder = makeInputTx ? newTxBuilder : txBuilder;
+                std::vector<int32_t> invalidatedEvidenceInputs;
 
                 for (auto &oneInput : spendsToClose[oneInvalidatedIdx])
                 {
@@ -9098,6 +9609,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                             checkP.IsValid() &&
                             checkP.evalCode != EVAL_NOTARY_EVIDENCE)
                         {
+                            invalidatedEvidenceInputs.push_back(oneInvalidatedBuilder.mtx.vin.size());
                             oneInvalidatedBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
                         }
                     }
@@ -9115,6 +9627,8 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                                                                         cnd.vtx[oneInvalidatedIdx].first.hash,
                                                                                         cnd.vtx[oneInvalidatedIdx].first.n,
                                                                                         height);
+
+                    oneConfirmedFinalization.evidenceInputs = invalidatedEvidenceInputs;
 
                     cp = CCinit(&CC, EVAL_FINALIZE_NOTARIZATION);
                     dests = std::vector<CTxDestination>({CPubKey(ParseHex(CC.CChexstr))});
@@ -9164,10 +9678,10 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
         }
         break;
     }
-    return retVal;
+    return retVal || txBuilders.size();
 }
 
-bool CallNotary(const CRPCChainData &notarySystem, std::string command, const UniValue &params, UniValue &result, UniValue &error);
+bool CallNotary(const CRPCChainData &notarySystem, std::string command, const UniValue &params, UniValue &result, UniValue &error, int timeout=15);
 
 bool CPBaaSNotarization::FindFinalizedIndexByVDXFKey(const uint160 &notarizationIdxKey,
                                                      CObjectFinalization &confirmedFinalization,
@@ -9185,87 +9699,77 @@ bool CPBaaSNotarization::FindFinalizedIndexByVDXFKey(const uint160 &notarization
         return retVal;
     }
 
-    if (selectLast)
+    // a rejected sibling under this key does not decide; another unspent output with the same content may be
+    // unfinalized or confirmed, so walk the unspent entries in the chosen order and stop at the first that is not rejected
+    bool sawRejected = false;
+    for (int pass = 0; pass < addressIndex.size(); pass++)
     {
-        for (int i = addressIndex.size() - 1; i >= 0; i--)
-        {
-            auto &oneIndexEntry = addressIndex[i];
-            if (oneIndexEntry.first.spending)
-            {
-                continue;
-            }
-            earnedNotarizationIndex = oneIndexEntry;
-            break;
-        }
-    }
-    else
-    {
-        for (auto &oneIndexEntry : addressIndex)
-        {
-            if (oneIndexEntry.first.spending)
-            {
-                continue;
-            }
-            earnedNotarizationIndex = oneIndexEntry;
-            break;
-        }
-    }
-    if (!earnedNotarizationIndex.first.blockHeight)
-    {
-        LogPrint("notarization", "Unable to locate transaction for index key\n");
-        return retVal;
-    }
-
-    uint160 finalizedNotarizationKey = CCrossChainRPCData::GetConditionID(CObjectFinalization::ObjectFinalizationFinalizedKey(),
-                                                                          earnedNotarizationIndex.first.txhash,
-                                                                          earnedNotarizationIndex.first.index);
-
-    addressIndex.clear();
-    if (!GetAddressIndex(finalizedNotarizationKey, CScript::P2IDX, addressIndex) ||
-         !addressIndex.size())
-    {
-        confirmedFinalization = CObjectFinalization();
-        return true;
-    }
-
-    CAddressIndexDbEntry finalizationIndex;
-    for (auto &oneIndexEntry : addressIndex)
-    {
+        auto &oneIndexEntry = addressIndex[selectLast ? addressIndex.size() - 1 - pass : pass];
         if (oneIndexEntry.first.spending)
         {
             continue;
         }
-        finalizationIndex = oneIndexEntry;
-        break;
-    }
-    if (!finalizationIndex.first.blockHeight)
-    {
-        LogPrint("notarization", "Unable to locate indexed finalization transaction for index key\n");
-        return retVal;
-    }
 
-    CTransaction finalizationTx;
-    uint256 blkHash;
-    COptCCParams fP;
-    if (!myGetTransaction(finalizationIndex.first.txhash, finalizationTx, blkHash) ||
-        finalizationIndex.first.index >= finalizationTx.vout.size() ||
-        !(finalizationTx.vout[finalizationIndex.first.index].scriptPubKey.IsPayToCryptoCondition(fP) &&
-            fP.IsValid() &&
-            fP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
-            fP.vData.size() &&
-            (confirmedFinalization = CObjectFinalization(fP.vData[0])).IsValid()))
-    {
-        LogPrint("notarization", "Invalid finalization transaction for index key, smart transaction is %s, eval code: %u\n", fP.IsValid() ? "VALID" : "INVALID", fP.evalCode);
-        return retVal;
-    }
+        uint160 finalizedNotarizationKey = CCrossChainRPCData::GetConditionID(CObjectFinalization::ObjectFinalizationFinalizedKey(),
+                                                                              oneIndexEntry.first.txhash,
+                                                                              oneIndexEntry.first.index);
+        std::vector<CAddressIndexDbEntry> finalizationAddressIndex;
+        if (!GetAddressIndex(finalizedNotarizationKey, CScript::P2IDX, finalizationAddressIndex) || !finalizationAddressIndex.size())
+        {
+            // not finalized: this entry answers for the key
+            earnedNotarizationIndex = oneIndexEntry;
+            confirmedFinalization = CObjectFinalization();
+            return true;
+        }
 
-    // if the entry is finalized and not confirmed
-    if (!confirmedFinalization.IsConfirmed())
+        CAddressIndexDbEntry finalizationIndex;
+        for (auto &oneFinalizationEntry : finalizationAddressIndex)
+        {
+            if (oneFinalizationEntry.first.spending)
+            {
+                continue;
+            }
+            finalizationIndex = oneFinalizationEntry;
+            break;
+        }
+        if (!finalizationIndex.first.blockHeight)
+        {
+            LogPrint("notarization", "Unable to locate indexed finalization transaction for index key\n");
+            return retVal;
+        }
+
+        CTransaction finalizationTx;
+        uint256 blkHash;
+        COptCCParams fP;
+        CObjectFinalization oneFinalization;
+        if (!myGetTransaction(finalizationIndex.first.txhash, finalizationTx, blkHash) ||
+            finalizationIndex.first.index >= finalizationTx.vout.size() ||
+            !(finalizationTx.vout[finalizationIndex.first.index].scriptPubKey.IsPayToCryptoCondition(fP) &&
+                fP.IsValid() &&
+                fP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                fP.vData.size() &&
+                (oneFinalization = CObjectFinalization(fP.vData[0])).IsValid()))
+        {
+            LogPrint("notarization", "Invalid finalization transaction for index key, smart transaction is %s, eval code: %u\n", fP.IsValid() ? "VALID" : "INVALID", fP.evalCode);
+            return retVal;
+        }
+
+        earnedNotarizationIndex = oneIndexEntry;
+        confirmedFinalization = oneFinalization;
+        if (oneFinalization.IsConfirmed())
+        {
+            return true;
+        }
+        // finalized and not confirmed is a rejected sibling; keep looking
+        sawRejected = true;
+    }
+    if (sawRejected)
     {
-        LogPrint("notarization", "Finalization unconfirmed on transaction %s with finalization:\n%s\n", finalizationIndex.first.txhash.GetHex().c_str(), confirmedFinalization.ToUniValue().write(1,2).c_str());
+        LogPrint("notarization", "Finalization unconfirmed on transaction %s with finalization:\n%s\n", earnedNotarizationIndex.first.txhash.GetHex().c_str(), confirmedFinalization.ToUniValue().write(1,2).c_str());
         return false;
     }
-    return true;
+    LogPrint("notarization", "Unable to locate transaction for index key\n");
+    return retVal;
 }
 
 bool CPBaaSNotarization::FindFinalizedIndexesByVDXFKey(const uint160 &notarizationIdxKey,
@@ -9547,6 +10051,17 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
             crosschainCND.lastConfirmed = 0;
             crosschainCND.vtx.insert(crosschainCND.vtx.begin(), std::make_pair(CUTXORef(notarizationRef.txIn.prevout), definitionNotarization));
 
+            CTransaction defTx;
+            uint256 defBlockHash;
+            if (!myGetTransaction(notarizationRef.txIn.prevout.hash, defTx, defBlockHash) || defBlockHash.IsNull())
+            {
+                LogPrintf("Unable to locate definition notarization block for %s\n", EncodeDestination(CIdentityID(systemID)).c_str());
+                return retVal;
+            }
+            blockHashes.insert(blockHashes.begin(), defBlockHash);
+            evidence.insert(evidence.begin(), std::vector<std::tuple<CObjectFinalization, CNotaryEvidence>>());
+            counterEvidence.insert(counterEvidence.begin(), std::vector<std::tuple<CObjectFinalization, CNotaryEvidence, CProofRoot, CProofRoot>>());
+
             if (crosschainCND.vtx.size() == 1)
             {
                 crosschainCND.bestChain = 0;
@@ -9581,13 +10096,27 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
                 // though we should agree with the data, also make sure that if it required proof,
                 // it is proven with a future root we agree with, ensuring that it is not forking off from or trying to front run this chain
                 bool isValid = true;
+                bool signedRootMismatch = false;
                 bool isPotentialRevoke = false;
                 std::set<uint160> idSigSet;
                 auto proofIt = crosschainCND.vtx[i].second.proofRoots.find(ASSETCHAINS_CHAINID);
                 if (proofIt != crosschainCND.vtx[i].second.proofRoots.end() &&
-                    proofIt->second != CProofRoot::GetProofRoot(proofIt->second.rootHeight))
+                    proofIt->second.rootHeight > chainActive.Height())
+                {
+                    // cannot evaluate yet: neither agree nor disagree, never a revoke signal
+                    isValid = false;
+                }
+                else if (proofIt != crosschainCND.vtx[i].second.proofRoots.end() &&
+                         proofIt->second != CProofRoot::GetProofRoot(proofIt->second.rootHeight))
                 {
                     isValid = false;
+                    signedRootMismatch = true;
+                    if (i == 0)
+                    {
+                        // the other chain's confirmed notarization is not on this chain: a compromised notary set or contract,
+                        // or this node is on a branch the floor nodes refused
+                        LogPrintf("CROSS-CHAIN ERROR: Confirmed notarization on %s does not match this chain at height %u\n", EncodeDestination(CIdentityID(systemID)).c_str(), proofIt->second.rootHeight);
+                    }
                     if (pNotaryCurrency->proofProtocol == CCurrencyDefinition::PROOF_ETHNOTARIZATION)
                     {
                         isPotentialRevoke = true;
@@ -9608,13 +10137,34 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
                     {
                         if (!notaryRevokeID.IsNull())
                         {
-                            std::map<uint32_t, std::map<CIdentityID, CIdentitySignature>> confirmedByHeight;
-                            std::vector<CNotarySignature> sigVec = std::get<1>(oneEvidenceItem).GetNotarySignatures(&confirmedByHeight);
-                            for (auto &oneConfirmedMap : confirmedByHeight)
+                            auto notarySignatures = std::get<1>(oneEvidenceItem).GetNotarySignatures();
+                            CCurrencyDefinition::EHashTypes hashType = CCurrencyDefinition::EHashTypes::HASH_BLAKE2BMMR;
+                            if (notarySignatures.size() && notarySignatures[0].signatures.size())
                             {
-                                if (oneConfirmedMap.second.count(notaryRevokeID))
+                                hashType = (CCurrencyDefinition::EHashTypes)(notarySignatures[0].signatures.begin()->second.hashType);
+                            }
+                            CPBaaSNotarization signedNotarization = crosschainCND.vtx[i].second;
+                            std::map<CIdentityID, CIdentitySignature> notarySetConfirms;
+                            if (CIdentitySignature::IsValidHashType(hashType) && signedNotarization.SetMirror(false))
+                            {
+                                CNativeHashWriter hw(hashType);
+                                hw << signedNotarization;
+                                std::get<1>(oneEvidenceItem).CheckSignatureConfirmation(hw.GetHash(), hashType, notarySet, 1, chainActive.Height(),
+                                                                                       nullptr, nullptr, &notarySetConfirms);
+                            }
+                            if (signedRootMismatch && notarySetConfirms.count(notaryRevokeID))
+                            {
+                                isPotentialRevoke = true;
+                            }
+                            else if (LogAcceptCategory("notarization"))
+                            {
+                                for (auto &oneSig : notarySignatures)
                                 {
-                                    isPotentialRevoke = true;
+                                    if (oneSig.signatures.count(notaryRevokeID))
+                                    {
+                                        LogPrintf("%s: signature block lists %s without a verifiable signature; not a revoke signal\n", __func__, EncodeDestination(CIdentityID(notaryRevokeID)).c_str());
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -9629,8 +10179,13 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
                             autoProof.chainObjects[2]->objectType == CHAINOBJ_TRANSACTION_PROOF)
                         {
                             uint32_t futureHeight = ((CChainObject<CProofRoot> *)autoProof.chainObjects[1])->object.rootHeight;
-                            if (futureHeight > chainActive.Height() ||
-                                ((CChainObject<CProofRoot> *)autoProof.chainObjects[1])->object != CProofRoot::GetProofRoot(futureHeight))
+                            if (futureHeight > chainActive.Height())
+                            {
+                                isValid = false;
+                                isPotentialRevoke = false;
+                                continue;
+                            }
+                            else if (((CChainObject<CProofRoot> *)autoProof.chainObjects[1])->object != CProofRoot::GetProofRoot(futureHeight))
                             {
                                 // we don't agree with this one because of the proof root, so we will ignore its existence
                                 isValid = false;
@@ -9656,25 +10211,25 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
                 }
             }
         }
-    }
 
-    // our latest confirmed is what we may submit.
-    // if it is already on that chain, we have nothing to do
-    if (cnd.forks[cnd.bestChain].size() <= 1 ||
-        (!cnd.vtx[cnd.forks[cnd.bestChain][1]].second.proofRoots.count(ASSETCHAINS_CHAINID) &&
-         !cnd.vtx[cnd.forks[cnd.bestChain][1]].second.IsDefinitionNotarization()))
-    {
-        LogPrint("notarization", "No confirming notarization with root for %s\n", EncodeDestination(CIdentityID(systemID)).c_str());
-    }
+        // our latest confirmed is what we may submit.
+        // if it is already on that chain, we have nothing to do
+        if (cnd.forks[cnd.bestChain].size() <= 1 ||
+            (!cnd.vtx[cnd.forks[cnd.bestChain][1]].second.proofRoots.count(ASSETCHAINS_CHAINID) &&
+            !cnd.vtx[cnd.forks[cnd.bestChain][1]].second.IsDefinitionNotarization()))
+        {
+            LogPrint("notarization", "No confirming notarization with root for %s\n", EncodeDestination(CIdentityID(systemID)).c_str());
+        }
 
-    // if the alternate chain has knowledge of is prelaunch,
-    // we will prove the block 1 coinbase with the new confirmed notarization
-    // and the confirmed notarization with the next
-    auto pfirstProofIdxIt = mapBlockIndex.find(notarizationTxes[cnd.lastConfirmed].second);
-    if (pfirstProofIdxIt == mapBlockIndex.end())
-    {
-        LogPrintf("%s: ERROR: block for notarization invalid\n", __func__);
-        return retVal;
+        // if the alternate chain has knowledge of is prelaunch,
+        // we will prove the block 1 coinbase with the new confirmed notarization
+        // and the confirmed notarization with the next
+        auto pfirstProofIdxIt = mapBlockIndex.find(notarizationTxes[cnd.lastConfirmed].second);
+        if (pfirstProofIdxIt == mapBlockIndex.end())
+        {
+            LogPrintf("%s: ERROR: block for notarization invalid\n", __func__);
+            return retVal;
+        }
     }
 
     CPBaaSNotarization newConfirmedNotarization = cnd.vtx[cnd.lastConfirmed].second;
@@ -9930,6 +10485,12 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
                                                                     earnedNotarizationIndexEntry.first.index).ToUniValue());
 
             // any roots between our new notarization and the one we are agreeing to/confirming are challenge roots
+            if (confirmingIdx >= blockHashes.size())
+            {
+                LogPrintf("%s: Mismatched index and block hash sizes\n", __func__);
+                return retVal;
+            }
+
             UniValue challengeRoots(UniValue::VARR);
             for (int challengeNum = confirmingIdx + 1; challengeNum < crosschainCND.vtx.size(); challengeNum++)
             {
@@ -10252,7 +10813,7 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
     printf("%s: hex after univalue:\n%s\n", __func__, HexBytes(&(notVec2[0]), notVec2.size()).c_str());
     printf("%s: hex after reserialization:\n%s\n", __func__, HexBytes(&(notVec3[0]), notVec3.size()).c_str()); */
 
-    if (!CallNotary(externalSystem, "submitacceptednotarization", params, result, error) ||
+    if (!CallNotary(externalSystem, "submitacceptednotarization", params, result, error, 60) ||
         !error.isNull() ||
         (strTxId = uni_get_str(result)).empty() ||
         !IsHex(strTxId))
@@ -10574,6 +11135,17 @@ bool VerifyAndCheckImportNotarization(const CTransaction &tx, int32_t outNum, co
                 }
             }
 
+            // the builder derives the import notarization's proposer from the confirmed notarization (pbaas.cpp:8702-8708);
+            // require the same derivation so the import builder cannot choose the notarization reward recipient
+            if (confirmed && IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)))
+            {
+                CTransferDestination expectedProposer = confirmedNotarization.ImportProposerFromProof();
+                if (!(TransferDestinationToDestination(currentNotarization.proposer) == TransferDestinationToDestination(expectedProposer)))
+                {
+                    return state.Error("Import notarization proposer does not match confirmed notarization");
+                }
+            }
+
             if (!confirmed)
             {
                 //if (LogAcceptCategory("notarization"))
@@ -10636,6 +11208,41 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
         currentNotarization.nVersion < CPBaaSNotarization::VERSION_PBAAS_MAINNET)
     {
         return state.Error("Invalid notarization version " + std::to_string(CPBaaSNotarization::VERSION_PBAAS_MAINNET));
+    }
+
+    // every co-notarized state the notarization carries is a currency state like the main one (reserves.h IsValid)
+    for (auto &oneState : currentNotarization.currencyStates)
+    {
+        if (!oneState.second.IsValid())
+        {
+            return state.Error("Invalid co-notarized currency state in notarization for " + EncodeDestination(CIdentityID(oneState.first)));
+        }
+    }
+
+    if (IsAfterSecondBridgeCleanupWindowStarts(curChainTipTime))
+    {
+        bool proposerOk = false;
+        switch (currentNotarization.proposer.TypeNoFlags())
+        {
+            case CTransferDestination::DEST_PK:
+            case CTransferDestination::DEST_PKH:
+            case CTransferDestination::DEST_ID:
+                proposerOk = currentNotarization.proposer.IsValid();
+                break;
+            case CTransferDestination::DEST_INVALID:
+                // definition, import and block-one notarizations carry no proposer
+                proposerOk = currentNotarization.proposer.destination.empty() &&
+                             currentNotarization.proposer.AuxDestCount() == 0;
+                break;
+        }
+        if (!proposerOk)
+        {
+            return state.Error("Notarization proposer must be empty, a public key, public key hash, or ID destination");
+        }
+        if (currentNotarization.proposer.HasGatewayLeg())
+        {
+            return state.Error("Notarization proposer may not specify a gateway");
+        }
     }
 
     // check aux destinations if this is an earned notarization, it cannot have auxdests
@@ -10723,6 +11330,28 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
             return state.Error("Incorrect proof root in notarization transaction");
         }
 
+        // an earned notarization's states for currencies of this chain are this chain's own state as of its proof root
+        // height, which is where the builder takes them from (CreateEarnedNotarization), so consensus holds it to that
+        if (p.evalCode == EVAL_EARNEDNOTARIZATION &&
+            !currentNotarization.IsBlockOneNotarization() &&
+            IsAfterSecondBridgeCleanupWindowStarts(curChainTipTime))
+        {
+            for (auto &oneState : currentNotarization.currencyStates)
+            {
+                CCurrencyDefinition stateDef = ConnectedChains.GetCachedCurrency(oneState.first);
+                if (!stateDef.IsValid() || stateDef.systemID != ASSETCHAINS_CHAINID)
+                {
+                    continue;
+                }
+                CCoinbaseCurrencyState expectedState = ConnectedChains.GetCurrencyState(oneState.first, notarizationRoot.rootHeight, false);
+                if (!expectedState.IsValid() || ::GetHash(expectedState) != ::GetHash(oneState.second))
+                {
+                    return state.Error("Earned notarization currency state for " + EncodeDestination(CIdentityID(oneState.first)) +
+                                       " does not match this chain at its proof root height");
+                }
+            }
+        }
+
         // earned notarizations are only supported for
         if (p.evalCode == EVAL_EARNEDNOTARIZATION &&
             !currentNotarization.IsBlockOneNotarization() &&
@@ -10738,6 +11367,11 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
     }
 
     CCurrencyDefinition curDef = ConnectedChains.GetCachedCurrency(currentNotarization.currencyID);
+
+    // a definition notarization may only accompany the definition; the chain-only lookup tells the two apart before
+    // the in-sync block below resolves a same-transaction definition into curDef
+    bool currencyOnChain = curDef.IsValid();
+
     bool absenceAllowed = false;
     if (p.evalCode == EVAL_ACCEPTEDNOTARIZATION &&
         curDef.IsValid() &&
@@ -10862,6 +11496,29 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                     return state.Error("Earned notarizations temporarily disabled by notification oracle " + PBAAS_DEFAULT_NOTIFICATION_ORACLE);
                 }
 
+                // earned notarizations exist only on a chain that launched and describe that chain or its notary system;
+                // neither can be refunding, so the flag is invalid here in either form
+                if (currentNotarization.IsRefunding() || currentNotarization.currencyState.IsRefunding())
+                {
+                    return state.Error("Refunding state is invalid in an earned notarization");
+                }
+
+                // block one and definition flags skip the descent and transition checks and are only valid in block 1
+                if (height > 1 &&
+                    (currentNotarization.IsBlockOneNotarization() ||
+                    currentNotarization.IsDefinitionNotarization() ||
+                    currentNotarization.IsPreLaunch() ||
+                    currentNotarization.IsSameChain()))
+                {
+                    return state.Error("Block one, definition, pre-launch or same-chain flags are invalid in an earned notarization after block 1");
+                }
+
+                if (height > 1 &&
+                    !((curDef.IsPBaaSChain() || curDef.IsGateway()) && curDef.SystemOrGatewayID() != ASSETCHAINS_CHAINID))
+                {
+                    return state.Error("Earned notarizations after block 1 must notarize an external system or gateway");
+                }
+
                 if ((curDef.IsPBaaSChain() || curDef.IsGateway()) &&
                      curDef.SystemOrGatewayID() != ASSETCHAINS_CHAINID)
                 {
@@ -10907,11 +11564,11 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                         }
 
                         std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> lastConfirmedNotarization =
-                            GetLastConfirmedNotarization(currentNotarization.currencyID, height - 1);
+                            GetLastConfirmedNotarization(currentNotarization.currencyID, height - 1, true);
 
                         if (!std::get<0>(lastConfirmedNotarization))
                         {
-                            return state.Error("Cannot get last confirmed notarization");
+                            return TransientError(state, "Cannot get last confirmed notarization");
                         }
 
                         CPBaaSNotarization lastLocalConfirmed = currentNotarization;
@@ -10932,9 +11589,13 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                             CPBaaSNotarization::FindFinalizedIndexByVDXFKey(notarizationIdxKey, lastConfirmedF, lastConfirmedAddressIndexKey);
 
                         // confirm that we're never backsliding, and once one is found, they must move forward
-                        notarizationIdxKey = CCrossChainRPCData::GetConditionID(priorNotarization.currencyID,
+                        const CPBaaSNotarization &backslideFloor =
+                            IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) ?
+                                std::get<2>(lastConfirmedNotarization) :
+                                priorNotarization;
+                        notarizationIdxKey = CCrossChainRPCData::GetConditionID(backslideFloor.currencyID,
                                                                                 CPBaaSNotarization::EarnedNotarizationKey(),
-                                                                                priorNotarization.hashPrevCrossNotarization);
+                                                                                backslideFloor.hashPrevCrossNotarization);
 
                         CObjectFinalization priorLastConfirmedF;
                         CAddressIndexDbEntry priorLastConfirmedAddressIndexKey;
@@ -11043,6 +11704,25 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                 height - 1) &&
                             addresses.size())
                         {
+                            std::set<CUTXORef> spentEntries;
+
+                            // if no conflicts, we should have one transaction only, and it should be our prior
+                            // if we have more than one, we must also have full proof
+                            for (auto &oneOutput : addresses)
+                            {
+                                if (oneOutput.first.spending)
+                                {
+                                    CTransaction spendingTx;
+                                    uint256 spendingBlockHash;
+                                    if (!myGetTransaction(oneOutput.first.txhash, spendingTx, spendingBlockHash) ||
+                                        spendingTx.vin.size() <= oneOutput.first.index)
+                                    {
+                                        return TransientError(state, "ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                    }
+                                    spentEntries.insert(spendingTx.vin[oneOutput.first.index].prevout);
+                                }
+                            }
+
                             // if no conflicts, we should have one transaction only, and it should be our prior
                             // if we have more than one, we must also have full proof
                             for (auto &oneOutput : addresses)
@@ -11051,6 +11731,7 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                 uint256 oneBlockHash;
                                 CPBaaSNotarization oneNotarization;
                                 if (oneOutput.first.spending ||
+                                    spentEntries.count(CUTXORef(oneOutput.first.txhash, oneOutput.first.index)) ||
                                     (oneOutput.first.txhash == currentNotarization.prevNotarization.hash &&
                                      oneOutput.first.index == currentNotarization.prevNotarization.n))
                                 {
@@ -11061,7 +11742,14 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                     !(oneNotarization = CPBaaSNotarization(oneNotarizationTx.vout[oneOutput.first.index].scriptPubKey)).IsValid() ||
                                     oneNotarization.currencyID != currentNotarization.currencyID)
                                 {
-                                    return state.Error("ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                    return TransientError(state, "ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                }
+                                if (!oneNotarization.IsBlockOneNotarization() &&
+                                    !oneNotarization.IsDefinitionNotarization() &&
+                                    spentEntries.count(oneNotarization.prevNotarization))
+                                {
+                                    spentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                                    continue;
                                 }
                                 challengingRoots.push_back(oneNotarization.proofRoots[currentNotarization.currencyID]);
                             }
@@ -11088,14 +11776,20 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                 {
                                     return state.Error("Currency state changed without proofroot change");
                                 }
-                                // verify that currency states have also not changed
+                                // verify that co-notarized currency states have also not changed
+                                bool checkCoStates = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1));
                                 for (auto &oneState : priorNotarization.currencyStates)
                                 {
-                                    CCurrencyDefinition checkStateDef = ConnectedChains.GetCachedCurrency(oneState.second.GetID());
-                                    if (checkStateDef.systemID == currentNotarization.currencyID &&
-                                        ::AsVector(priorNotarization.currencyState) != ::AsVector(currentNotarization.currencyState))
+                                    CCurrencyDefinition checkStateDef = ConnectedChains.GetCachedCurrency(oneState.first);
+                                    if (checkStateDef.systemID == currentNotarization.currencyID)
                                     {
-                                        return state.Error("Currency state changed without proofroot change 1");
+                                        auto curIt = currentNotarization.currencyStates.find(oneState.first);
+                                        if (checkCoStates ?
+                                                (curIt == currentNotarization.currencyStates.end() || ::AsVector(oneState.second) != ::AsVector(curIt->second)) :
+                                                (::AsVector(priorNotarization.currencyState) != ::AsVector(currentNotarization.currencyState)))
+                                        {
+                                            return state.Error("Co-notarized currency state changed without proofroot change");
+                                        }
                                     }
                                 }
                             }
@@ -11183,6 +11877,31 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
             }
             else
             {
+                // the block-one flag belongs to block one; the definition flag belongs to the transaction defining the
+                // currency, so a currency the chain already has can carry neither
+                if (currentNotarization.IsBlockOneNotarization() && height != 1)
+                {
+                    return state.Error("Block one notarization flag outside block one");
+                }
+                if (currentNotarization.IsDefinitionNotarization() && currencyOnChain)
+                {
+                    bool onChain = true;
+                    if (IsVerusActive() && currentNotarization.currencyID == ASSETCHAINS_CHAINID)
+                    {
+                        CCurrencyDefinition onChainDef;
+                        int32_t chainDefHeight = 0;
+                        if (!GetCurrencyDefinition(currentNotarization.currencyID, onChainDef, &chainDefHeight) ||
+                            !chainDefHeight)
+                        {
+                            onChain = false;
+                        }
+                    }
+                    if (onChain)
+                    {
+                        return state.Error("Definition notarization for a currency the chain already defines");
+                    }
+                }
+
                 std::tuple<uint32_t, CTransaction, CUTXORef, CPBaaSNotarization> priorNotarizationInfo;
 
                 if (!(currentNotarization.IsDefinitionNotarization() ||
@@ -11230,6 +11949,10 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                     if (notarySignatures.size() && notarySignatures[0].signatures.size())
                     {
                         hashType = (CCurrencyDefinition::EHashTypes)(notarySignatures[0].signatures.begin()->second.hashType);
+                        if (!CIdentitySignature::IsValidHashType(hashType))
+                        {
+                            return state.Error("Invalid hash type in notary signature");
+                        }
                     }
 
                     if (ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisablePBaaSCrossChainKey()))
@@ -11258,13 +11981,13 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                     }
 
                     // TODO AUTONOTARIZATION: undo the time-based disablement after review and confirmation of return to autonotarization
-                    bool signatureRequired = IsAfterBridgeCleanupWindowStarts(chainActive.LastTip()->nTime) ||
+                    bool signatureRequired = IsAfterBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) ||
                                              !curDef.IsPBaaSChain() ||
                                              curDef.notarizationProtocol != curDef.NOTARIZATION_AUTO ||
                                              curDef.proofProtocol != curDef.PROOF_PBAASMMR;
 
                     hw << currentNotarization;
-                    if (evidence.CheckSignatureConfirmation(hw.GetHash(), hashType, curDef.GetNotarySet(), curDef.minNotariesConfirm, height - 1) !=
+                    if (evidence.CheckSignatureConfirmation(hw.GetHash(), hashType, curDef.GetNotarySet(), curDef.MinimumNotariesConfirm(), height - 1) !=
                             CNotaryEvidence::EStates::STATE_CONFIRMED &&
                         signatureRequired)
                     {
@@ -11305,11 +12028,11 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                         // which whould total to the same values, but may have different recipients
 
                         // get last confirmed notarization if there is one for last confirmed height param
-                        auto lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(normalizedNotarization.currencyID, height - 1);
+                        auto lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(normalizedNotarization.currencyID, height - 1, true);
                         if (!std::get<0>(lastConfirmedNotarizationInfo))
                         {
-                            lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(normalizedNotarization.currencyID, height - 1);
-                            return state.Error("Unable to get prior confirmed accepted notarization");
+                            lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(normalizedNotarization.currencyID, height - 1, true);
+                            return TransientError(state, "Unable to get prior confirmed accepted notarization");
                         }
 
                         if (!IsNotarizationDescendent(normalizedNotarization, priorNotarizationInfo, lastConfirmedNotarizationInfo, state))
@@ -11319,7 +12042,13 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
 
                         vector<CAddressIndexDbEntry> addresses;
                         std::vector<CProofRoot> challengingRoots;
-                        if ((std::get<0>(priorNotarizationInfo) + 1) >= (height - 1) &&
+
+                        bool scanForChallengers = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) ?
+                                                      ((std::get<0>(priorNotarizationInfo) + 1) <= (height - 1)) :
+                                                      ((std::get<0>(priorNotarizationInfo) + 1) >= (height - 1));
+
+                        if (scanForChallengers &&
+                            (std::get<0>(priorNotarizationInfo) + 1) <= (height - 1) &&
                             GetAddressIndex(
                                 CCrossChainRPCData::GetConditionID(normalizedNotarization.currencyID, CPBaaSNotarization::NotaryNotarizationKey()),
                                 CScript::P2IDX,
@@ -11328,6 +12057,21 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                 height - 1) &&
                             addresses.size())
                         {
+                            std::set<CUTXORef> spentEntries;
+                            for (auto &oneOutput : addresses)
+                            {
+                                if (oneOutput.first.spending)
+                                {
+                                    CTransaction spendingTx;
+                                    uint256 spendingBlockHash;
+                                    if (!myGetTransaction(oneOutput.first.txhash, spendingTx, spendingBlockHash) ||
+                                        spendingTx.vin.size() <= oneOutput.first.index)
+                                    {
+                                        return TransientError(state, "ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                    }
+                                    spentEntries.insert(spendingTx.vin[oneOutput.first.index].prevout);
+                                }
+                            }
                             // if no conflicts, we should have one transaction only, and it should be our prior
                             // if we have more than one, we must also have full proof
                             for (auto &oneOutput : addresses)
@@ -11336,6 +12080,7 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                 uint256 oneBlockHash;
                                 CPBaaSNotarization oneNotarization;
                                 if (oneOutput.first.spending ||
+                                    spentEntries.count(CUTXORef(oneOutput.first.txhash, oneOutput.first.index)) ||
                                     (oneOutput.first.txhash == normalizedNotarization.prevNotarization.hash &&
                                      oneOutput.first.index == normalizedNotarization.prevNotarization.n))
                                 {
@@ -11346,7 +12091,14 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                                     !(oneNotarization = CPBaaSNotarization(oneNotarizationTx.vout[oneOutput.first.index].scriptPubKey)).IsValid() ||
                                     oneNotarization.currencyID != normalizedNotarization.currencyID)
                                 {
-                                    return state.Error("ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                    return TransientError(state, "ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                }
+                                if (!oneNotarization.IsBlockOneNotarization() &&
+                                    !oneNotarization.IsDefinitionNotarization() &&
+                                    spentEntries.count(oneNotarization.prevNotarization))
+                                {
+                                    spentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                                    continue;
                                 }
                                 challengingRoots.push_back(oneNotarization.proofRoots[normalizedNotarization.currencyID]);
                             }
@@ -11507,9 +12259,15 @@ CObjectFinalization::GetFinalizationEvidence(const CTransaction &thisTx, int32_t
         CNotaryEvidence oneEvidenceObj;
         std::vector<CNotaryEvidence> evidenceInVec;
         CObjectFinalization priorFinalization;
+
+        std::set<int32_t> seenInputs;
         for (int i = 0; i < evidenceInputs.size(); i++)
         {
             auto oneIn = evidenceInputs[i];
+            if (!seenInputs.insert(oneIn).second)
+            {
+                continue;       // a repeated input index adds no evidence
+            }
 
             if (thisTx.vin.size() <= oneIn)
             {
@@ -11518,25 +12276,20 @@ CObjectFinalization::GetFinalizationEvidence(const CTransaction &thisTx, int32_t
                 return emptyVec;
             }
 
-            uint256 hashBlock;
-            if ((priorOutputTx.GetHash().IsNull() ||
-                 priorOutputTx.GetHash() != thisTx.vin[oneIn].prevout.hash) &&
-                !myGetTransaction(thisTx.vin[oneIn].prevout.hash, priorOutputTx, hashBlock))
+            // classify the spent output without a block-store load where possible: the mempool, then the UTXO set,
+            // then the block store. The transaction under check has every input in the first two, so unrelated
+            // inputs cost nothing; only an input that is itself a finalization loads its transaction, below
+            CTxOut priorOutput;
+            int unbudgetedLoads = 0;
+            if (!GetSpentOutput(thisTx.vin[oneIn].prevout, priorOutput, unbudgetedLoads, std::numeric_limits<int>::max()))
             {
-                state.Error(std::string(__func__) + ": cannot access transaction " + thisTx.vin[oneIn].prevout.hash.GetHex() + " for notarization evidence");
-                LogPrint("notarization", "%s: cannot access transaction %s for notarization evidence\n", __func__, thisTx.vin[oneIn].prevout.hash.GetHex().c_str());
-                return emptyVec;
-            }
-
-            if (priorOutputTx.vout.size() <= thisTx.vin[oneIn].prevout.n)
-            {
-                state.Error(std::string(__func__) + ": evidence input references output beyond transaction");
-                LogPrint("notarization", "%s: evidence input references output beyond transaction\n", __func__);
+                state.Error(std::string(__func__) + ": cannot access output " + thisTx.vin[oneIn].prevout.ToString() + " for notarization evidence");
+                LogPrint("notarization", "%s: cannot access output %s for notarization evidence\n", __func__, thisTx.vin[oneIn].prevout.ToString().c_str());
                 return emptyVec;
             }
 
             COptCCParams inP;
-            if (priorOutputTx.vout[thisTx.vin[oneIn].prevout.n].scriptPubKey.IsPayToCryptoCondition(inP) &&
+            if (priorOutput.scriptPubKey.IsPayToCryptoCondition(inP) &&
                 inP.IsValid() &&
                 inP.evalCode == EVAL_NOTARY_EVIDENCE &&
                 inP.vData.size() &&
@@ -11596,6 +12349,17 @@ CObjectFinalization::GetFinalizationEvidence(const CTransaction &thisTx, int32_t
                         }
                     }
                     evidenceInVec.clear();
+                }
+
+                // the recursion walks the prior finalization's own evidence inputs, so it needs that transaction
+                uint256 hashBlock;
+                if ((priorOutputTx.GetHash().IsNull() ||
+                     priorOutputTx.GetHash() != thisTx.vin[oneIn].prevout.hash) &&
+                    !myGetTransaction(thisTx.vin[oneIn].prevout.hash, priorOutputTx, hashBlock))
+                {
+                    state.Error(std::string(__func__) + ": cannot access transaction " + thisTx.vin[oneIn].prevout.hash.GetHex() + " for notarization evidence");
+                    LogPrint("notarization", "%s: cannot access transaction %s for notarization evidence\n", __func__, thisTx.vin[oneIn].prevout.hash.GetHex().c_str());
+                    return emptyVec;
                 }
 
                 CTransaction priorFinalizationTx;
@@ -11726,6 +12490,19 @@ bool PreCheckNotaryEvidence(const CTransaction &tx, int32_t outNum, CValidationS
     // or provide proof of a more powerful chain
     if (currentEvidence.type == currentEvidence.TYPE_NOTARY_EVIDENCE)
     {
+        for (auto oneRef : currentEvidence.evidence.chainObjects)
+        {
+            if (oneRef->objectType != CHAINOBJ_NOTARYSIGNATURE)
+            {
+                continue;
+            }
+            const CNotarySignature &rawSig = ((CChainObject<CNotarySignature> *)oneRef)->object;
+            if (!rawSig.IsValid() || rawSig.systemID != currentEvidence.systemID || rawSig.output != currentEvidence.output)
+            {
+                return state.Error("Mislabeled signature block: " + rawSig.ToUniValue().write(1,2));
+            }
+        }
+
         // get notarization
         CTransaction outputTx;
         uint256 blockHash;
@@ -11821,6 +12598,7 @@ bool CObjectFinalization::GetPendingEvidence(const CCurrencyDefinition &external
                 CProofRoot counterRoot = IsValidChallengeEvidence(externalSystem,
                                                                   normalizedNotarization.proofRoots[currencyID],
                                                                   oneEItem.second,
+                                                                  std::get<3>(oneFinalization).output,
                                                                   blockHash,
                                                                   invalidates,
                                                                   challengeStart,
@@ -11920,7 +12698,8 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
           (currentFinalization = CObjectFinalization(p.vData[0])).IsValid() &&
           p.IsEvalPKOut() &&
           currentFinalization.FinalizationType() == CObjectFinalization::EFinalizationType::FINALIZE_NOTARIZATION &&
-          ::AsVector(currentFinalization) == p.vData[0]))
+          ::AsVector(currentFinalization) == p.vData[0] &&
+          !(currentFinalization.IsConfirmed() && currentFinalization.IsRejected())))
     {
         return state.Error("Invalid finalization for notarization output");
     }
@@ -12081,15 +12860,17 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
     int numBlocksSignedNeeded = CPBaaSNotarization::MinBlocksToSignedNotarization(ConnectedChains.ThisChain().blockNotarizationModulo);
 
     // get last confirmed notarization if there is one for last confirmed height param
-    auto lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(curID, height - 1);
+    auto lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(curID, height - 1, true);
     if (!std::get<0>(lastConfirmedNotarizationInfo))
     {
         if (LogAcceptCategory("notarization"))
         {
-            lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(curID, height - 1);
+            lastConfirmedNotarizationInfo = GetLastConfirmedNotarization(curID, height - 1, true);
         }
         return state.Error("unable to get last confirmed notarization");
     }
+
+    bool isAfterSecondCleanupStarts = IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1));
 
     if (currentFinalization.IsConfirmed() || currentFinalization.IsRejected())
     {
@@ -12148,6 +12929,39 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
         if (currentFinalization.IsConfirmed())
         {
             LOCK(mempool.cs);
+
+            if (isAfterSecondCleanupStarts)
+            {
+                // a new confirmed finalization spends every confirmed finalization of its currency that is unspent as of the prior
+                // block, so confirmed finalizations always form one chain; the DB index alone is used so that live and syncing nodes
+                // see the same set
+                std::vector<CAddressUnspentDbEntry> unspentConfirmed;
+                uint160 confirmedKey = CCrossChainRPCData::GetConditionID(
+                    CCrossChainRPCData::GetConditionID(currentFinalization.currencyID, CObjectFinalization::ObjectFinalizationNotarizationKey()),
+                    CObjectFinalization::ObjectFinalizationConfirmedKey());
+                if (!GetAddressUnspent(confirmedKey, CScript::P2IDX, unspentConfirmed))
+                {
+                    return TransientError(state, "Cannot read confirmed finalization index");
+                }
+                std::set<CUTXORef> spent;
+                for (auto &oneIn : tx.vin)
+                {
+                    spent.insert(CUTXORef(oneIn.prevout));
+                }
+                for (auto &oneUnspent : unspentConfirmed)
+                {
+                    // after an unclean shutdown the index can hold entries from blocks above this one; they are not prior
+                    if (oneUnspent.second.blockHeight >= height)
+                    {
+                        continue;
+                    }
+                    if (!spent.count(CUTXORef(oneUnspent.first.txhash, oneUnspent.first.index)))
+                    {
+                        return state.Error("Confirmed finalization must spend all unspent prior confirmed finalizations");
+                    }
+                }
+            }
+
             std::tuple<uint32_t, CTransaction, CUTXORef, CPBaaSNotarization> priorNotarizationInfo =
                 GetPriorReferencedNotarization(finalizedTx, currentFinalization.output.n, normalizedNotarization);
 
@@ -12252,6 +13066,8 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                 }
             }
 
+            bool morePowerfulChainEvidence = false;
+
             if (tipFound)
             {
                 CUTXORef &tipTxOutput = proofDescr.challengeOutputs[0];
@@ -12273,27 +13089,146 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                     {
                         CChainPower ourPower = CChainPower::ExpandCompactPower(notarization.proofRoots[curID].compactPower);
 
+                        std::set<CUTXORef> spentEntries;
+                        std::set<CUTXORef> unspentEntries;
+
                         // if no conflicts, we should have one transaction only, and it should be our prior
                         // if we have more than one, we must also have full proof
                         for (auto &oneOutput : addresses)
                         {
-                            CTransaction oneNotarizationTx;
-                            uint256 oneBlockHash;
-                            CPBaaSNotarization oneNotarization;
                             if (oneOutput.first.spending)
+                            {
+                                CTransaction spendingTx;
+                                uint256 spendingBlockHash;
+                                if (!myGetTransaction(oneOutput.first.txhash, spendingTx, spendingBlockHash) ||
+                                    spendingTx.vin.size() <= oneOutput.first.index)
+                                {
+                                    return TransientError(state, "ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                }
+                                spentEntries.insert(spendingTx.vin[oneOutput.first.index].prevout);
+                            }
+                            else
+                            {
+                                unspentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                            }
+                        }
+
+                        // if no conflicts, we should have one transaction only, and it should be our prior
+                        // if we have more than one, we must also have full proof
+                        for (auto &oneOutput : addresses)
+                        {
+                            if (oneOutput.first.spending || spentEntries.count(CUTXORef(oneOutput.first.txhash, oneOutput.first.index)))
                             {
                                 continue;
                             }
+                            CTransaction oneNotarizationTx;
+                            uint256 oneBlockHash;
+                            CPBaaSNotarization oneNotarization;
+
                             if (!myGetTransaction(oneOutput.first.txhash, oneNotarizationTx, oneBlockHash) ||
                                 oneNotarizationTx.vout.size() <= oneOutput.first.index ||
                                 !(oneNotarization = CPBaaSNotarization(oneNotarizationTx.vout[oneOutput.first.index].scriptPubKey)).IsValid() ||
                                 oneNotarization.currencyID != notarization.currencyID)
                             {
-                                return state.Error("ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                                return TransientError(state, "ERROR: corrupt local chain data - should not move forward as a node. Bootstrap or resynchonrize blockchain.");
+                            }
+                            if ((!oneNotarization.IsBlockOneNotarization() && !oneNotarization.IsDefinitionNotarization()) &&
+                                spentEntries.count(oneNotarization.prevNotarization) ||
+                                !unspentEntries.count(oneNotarization.prevNotarization))
+                            {
+                                std::vector<CAddressIndexDbEntry> confirmCheckAddresses;
+
+                                // we need to find the finalization block for this notarization
+                                // if it is spent or not in our unspent, but there is no finalization, it isn't valid
+                                if (!GetAddressIndex(
+                                        CCrossChainRPCData::GetConditionID(CObjectFinalization::ObjectFinalizationFinalizedKey(), oneNotarization.prevNotarization.hash, oneNotarization.prevNotarization.n),
+                                    CScript::P2IDX,
+                                    confirmCheckAddresses) ||
+                                    !confirmCheckAddresses.size())
+                                {
+                                    // add this one to the suspect prior category
+                                    spentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                                    LogPrint("notarization", "%s: Skipping descendent of invalid or rejected notarization %s\n", __func__, oneNotarization.ToUniValue().write(1,2).c_str());
+                                    continue;
+                                }
+
+                                CAddressIndexDbEntry finalizedAddress;
+                                for (auto &oneAddress : confirmCheckAddresses)
+                                {
+                                    if (oneAddress.first.spending)
+                                    {
+                                        continue;
+                                    }
+                                    finalizedAddress = oneAddress;
+                                    break;
+                                }
+
+                                if (finalizedAddress.first.txhash.IsNull())
+                                {
+                                    // add this one to the suspect prior category
+                                    spentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                                    LogPrint("notarization", "%s: Skipping notarization with unknown prior finalization %s\n", __func__, oneNotarization.ToUniValue().write(1,2).c_str());
+                                    continue;
+                                }
+
+                                confirmCheckAddresses.clear();
+
+                                // we need to find the finalization block for this notarization at the same height it was confirmed
+                                if (// if passes sync with this first condition commented, remove it !IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) ||
+                                    !GetAddressIndex(
+                                        CCrossChainRPCData::GetConditionID(
+                                            CCrossChainRPCData::GetConditionID(notarization.currencyID, CObjectFinalization::ObjectFinalizationNotarizationKey()),
+                                            CObjectFinalization::ObjectFinalizationConfirmedKey()),
+                                    CScript::P2IDX,
+                                    confirmCheckAddresses,
+                                    finalizedAddress.first.blockHeight, finalizedAddress.first.blockHeight) ||
+                                    !confirmCheckAddresses.size())
+                                {
+                                    spentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                                    LogPrint("notarization", "%s: Skipping notarization with unknown finalization 2 %s\n", __func__, oneNotarization.ToUniValue().write(1,2).c_str());
+                                    continue;
+                                }
+
+                                finalizedAddress.first.SetNull();
+                                for (auto &oneAddress : confirmCheckAddresses)
+                                {
+                                    if (oneAddress.first.spending)
+                                    {
+                                        continue;
+                                    }
+                                    CTransaction outTx;
+                                    uint256 txBlockHash;
+                                    COptCCParams p;
+                                    CObjectFinalization of;
+                                    if (CUTXORef(oneAddress.first.txhash, oneAddress.first.index).GetOutputTransaction(outTx, txBlockHash, false) &&
+                                        outTx.vout.size() > oneAddress.first.index &&
+                                        outTx.vout[oneAddress.first.index].scriptPubKey.IsPayToCryptoCondition(p) &&
+                                        p.IsValid() &&
+                                        p.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                                        p.vData[0].size() &&
+                                        (of = CObjectFinalization(p.vData[0])).IsValid())
+                                    {
+                                        if (of.output != CUTXORef(oneNotarization.prevNotarization.hash, oneNotarization.prevNotarization.n))
+                                        {
+                                            continue;
+                                        }
+                                        finalizedAddress = oneAddress;
+                                        break;
+                                    }
+                                }
+
+                                if (finalizedAddress.first.txhash.IsNull())
+                                {
+                                    // add this one to the suspect prior category
+                                    spentEntries.insert(CUTXORef(oneOutput.first.txhash, oneOutput.first.index));
+                                    LogPrint("notarization", "%s: Skipping notarization with unknown prior finalization 3 %s\n", __func__, oneNotarization.ToUniValue().write(1,2).c_str());
+                                    continue;
+                                }
                             }
                             if (CChainPower::ExpandCompactPower(oneNotarization.proofRoots[curID].compactPower) > ourPower)
                             {
-                                return state.Error("ERROR: cannot confirm due to evidence of more powerful chain");
+                                morePowerfulChainEvidence = true;
+                                break;
                             }
                         }
                     }
@@ -12366,7 +13301,7 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                             oneEvidence.second.CheckSignatureConfirmation(objHash,
                                                                           hw.GetHashType(),
                                                                           notarySet,
-                                                                          pNotaryCurrency->minNotariesConfirm,
+                                                                          pNotaryCurrency->MinimumNotariesConfirm(),
                                                                           height - 1);
                         if (signatureState == CNotaryEvidence::STATE_CONFIRMED || signatureState == CNotaryEvidence::STATE_REJECTED)
                         {
@@ -12384,6 +13319,11 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                     pNotaryCurrency->notarizationProtocol == pNotaryCurrency->NOTARIZATION_NOTARY_CONFIRM))
                 {
                     return state.Error("notary witnesses reject notarization, so it cannot be confirmed");
+                }
+
+                if (morePowerfulChainEvidence && signatureState != CNotaryEvidence::STATE_CONFIRMED)
+                {
+                    return state.Error("ERROR: cannot confirm due to evidence of more powerful chain");
                 }
 
                 // fail if not confirmed and no chance for autonotarization
@@ -12410,9 +13350,16 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                 }
 
                 // if we get here, store the verified proof root of this chain as notarized
-                ConnectedChains.notarySystems[notarization.currencyID].lastConfirmedNotarization = notarization;
-                // we should persist this notarization off-chain as a checkpoint
-                // NOTE: this should be the last check before a return true
+                if (ConnectedChains.pendingFinalityCandidates.find(notarization.currencyID) == ConnectedChains.pendingFinalityCandidates.end() ||
+                    !ConnectedChains.pendingFinalityCandidates[notarization.currencyID].proofRoots.count(ASSETCHAINS_CHAINID) ||
+                    (notarization.proofRoots.count(ASSETCHAINS_CHAINID) &&
+                     ConnectedChains.pendingFinalityCandidates[notarization.currencyID].proofRoots[ASSETCHAINS_CHAINID].rootHeight <
+                        notarization.proofRoots[ASSETCHAINS_CHAINID].rootHeight))
+                {
+                    ConnectedChains.pendingFinalityCandidates[notarization.currencyID] = notarization;
+                    // we should persist this notarization off-chain as a checkpoint if we are part of an accepted block
+                    // NOTE: this should be the last check before a return true
+                }
             }
             else
             {
@@ -12457,7 +13404,7 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                                 oneEvidence.second.CheckSignatureConfirmation(objHash,
                                                                               hw.GetHashType(),
                                                                               notarySet,
-                                                                              pNotaryCurrency->minNotariesConfirm,
+                                                                              pNotaryCurrency->MinimumNotariesConfirm(),
                                                                               height - 1);
                             if (signatureState == CNotaryEvidence::STATE_CONFIRMED || signatureState == CNotaryEvidence::STATE_REJECTED)
                             {
@@ -12479,6 +13426,11 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                          pNotaryCurrency->notarizationProtocol != pNotaryCurrency->NOTARIZATION_AUTO))
                     {
                         return state.Error("Insufficient notary witnesses to confirm accepted notarization");
+                    }
+
+                    if (morePowerfulChainEvidence && signatureState != CNotaryEvidence::STATE_CONFIRMED)
+                    {
+                        return state.Error("ERROR: cannot confirm due to evidence of more powerful chain");
                     }
 
                     // if we have enough confirmations and enough blocks, we can confirm
@@ -12552,6 +13504,7 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                     tmpCounterRoot = IsValidChallengeEvidence(notaryCurrencyDef,
                                                               notarization.proofRoots[notaryCurrencyDef.SystemOrGatewayID()],
                                                               oneItem.second,
+                                                              currentFinalization.output,
                                                               txBlockHash,
                                                               invalidates,
                                                               tmpChallengeStartRoot,
@@ -12608,7 +13561,7 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                          evidenceMap[ASSETCHAINS_CHAINID][0].second.CheckSignatureConfirmation(objHash,
                                                                                                hw.GetHashType(),
                                                                                                notarySet,
-                                                                                               pNotaryCurrency->minNotariesConfirm,
+                                                                                               pNotaryCurrency->MinimumNotariesConfirm(),
                                                                                                height - 1) != CNotaryEvidence::STATE_REJECTED)
                     {
                         return state.Error("insufficient evidence to reject finalization");
@@ -12642,7 +13595,7 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
                                 oneEvidence.second.CheckSignatureConfirmation(objHash,
                                                                               hw.GetHashType(),
                                                                               notarySet,
-                                                                              pNotaryCurrency->minNotariesConfirm,
+                                                                              pNotaryCurrency->MinimumNotariesConfirm(),
                                                                               height - 1);
                             if (signatureState == CNotaryEvidence::STATE_REJECTED)
                             {
@@ -12662,8 +13615,13 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
             }
         }
     }
-    else if (notarization.currencyID != ASSETCHAINS_CHAINID)
+    else if (normalizedNotarization.currencyID != ASSETCHAINS_CHAINID)
     {
+        if (isAfterSecondCleanupStarts && tx.vout[outNum].nValue != 0)
+        {
+            return state.Error("invalid finalization output");
+        }
+
         // no pending notarization may be made for a notarization that is not still a descendent of the last
         // confirmed notarization. if the hash is null, it references the same transaction, and if there is a
         // notarization on that transaction, it is also checked, so we are fine to skip
@@ -12709,8 +13667,26 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
         }
         else
         {
+            // an output that already has a confirmed or rejected finalization gets no new pending finalization
+            if (CObjectFinalization::GetFinalizations(currentFinalization.output,
+                                                      CObjectFinalization::ObjectFinalizationFinalizedKey(),
+                                                      pCurNotarizationBlkIndex->GetHeight(),
+                                                      height - 1).size())
+            {
+                return state.Error("notarization already finalized; no new pending finalization");
+            }
+
+            // a notarization behind the last confirmed one of its currency may be rejected but never pended again: every
+            // unspent pending of the currency is read at every tip to find the pending set, so pendings on stale
+            // notarizations are a cost every node pays for as long as they stand
+            if (isAfterSecondCleanupStarts &&
+                pCurNotarizationBlkIndex->GetHeight() < std::get<0>(lastConfirmedNotarizationInfo))
+            {
+                return state.Error("no new pending finalization for a notarization behind the last confirmed");
+            }
+
             std::tuple<uint32_t, CTransaction, CUTXORef, CPBaaSNotarization> priorNotarizationInfo =
-                GetPriorReferencedNotarization(finalizedTx, currentFinalization.output.n, notarization);
+                GetPriorReferencedNotarization(finalizedTx, currentFinalization.output.n, normalizedNotarization);
 
             if (!std::get<0>(priorNotarizationInfo))
             {
@@ -12734,52 +13710,231 @@ bool PreCheckFinalizeNotarization(const CTransaction &tx, int32_t outNum, CValid
         bool hasSignature = false;
         bool invalidates = false;
 
-        for (auto &oneItem : evidenceVec)
+        if (notarization.proofRoots.count(notaryCurrencyDef.SystemOrGatewayID()) &&
+            notaryCurrencyDef.SystemOrGatewayID() != ASSETCHAINS_CHAINID &&
+            currentFinalization.IsChallenge())
         {
-            if (oneItem.second.GetNotarySignatures().size() &&
-                oneItem.second.CheckSignatureConfirmation(objHash, hw.GetHashType(), notarySet, pNotaryCurrency->minNotariesConfirm, height - 1) != CNotaryEvidence::EStates::STATE_INVALID)
+            bool proven = false;
+            for (auto &oneItem : evidenceVec)
             {
-                hasSignature = true;
-                break;
+                bool oneInvalidates = false;
+                CProofRoot oneStart;
+                CProofRoot oneCounter = IsValidChallengeEvidence(notaryCurrencyDef,
+                                                                notarization.proofRoots[notaryCurrencyDef.SystemOrGatewayID()],
+                                                                oneItem.second,
+                                                                currentFinalization.output,
+                                                                txBlockHash,
+                                                                oneInvalidates,
+                                                                oneStart,
+                                                                height - 1);
+                if (currentFinalization.Invalidates() ? oneInvalidates :
+                    (oneCounter.IsValid() &&
+                    (!currentFinalization.IsMorePowerful() ||
+                    CChainPower::ExpandCompactPower(oneCounter.compactPower) >
+                        CChainPower::ExpandCompactPower(notarization.proofRoots[notaryCurrencyDef.SystemOrGatewayID()].compactPower))))
+                {
+                    proven = true;
+                    break;
+                }
+            }
+            if (!proven)
+            {
+                return state.Error("challenge finalization flags not supported by evidence");
             }
         }
-        if (evidenceVec.size() && !hasSignature)
+
+        // a pending finalization that carries notary signatures must bring at least one notary whose signature is not
+        // already in a pending finalization of this notarization that this transaction leaves standing. a copied
+        // signature verifies but adds nothing, and earns neither admission nor the protocol exemption; a merge that
+        // spends the earlier pending keeps its signatures
+        std::set<CIdentityID> newSigners;
+        for (auto &oneItem : evidenceVec)
         {
-            // if this notarization refers to a pending notarization that we spend on the input, which refers to this same
-            // notarization or a pending finalization of it as evidence, we can spend it
-            if (currentFinalization.evidenceInputs.size())
+            std::map<CIdentityID, CIdentitySignature> notarySetRejects, notarySetConfirms;
+            if (oneItem.second.GetNotarySignatures().size() &&
+                oneItem.second.CheckSignatureConfirmation(objHash, hw.GetHashType(), notarySet, pNotaryCurrency->MinimumNotariesConfirm(), height - 1,
+                                                        nullptr, &notarySetRejects, &notarySetConfirms) != CNotaryEvidence::EStates::STATE_INVALID &&
+                (!isAfterSecondCleanupStarts || notarySetRejects.size() || notarySetConfirms.size()))
             {
-                for (auto oneInIdx : currentFinalization.evidenceInputs)
+                hasSignature = true;
+                if (!isAfterSecondCleanupStarts)
                 {
-                    if (oneInIdx >= tx.vin.size())
+                    break;
+                }
+                for (auto &oneSig : notarySetConfirms)
+                {
+                    newSigners.insert(oneSig.first);
+                }
+                for (auto &oneSig : notarySetRejects)
+                {
+                    newSigners.insert(oneSig.first);
+                }
+            }
+        }
+
+        if (hasSignature && isAfterSecondCleanupStarts)
+        {
+            // only a pending finalization still standing on the chain can hold a signature this one copies, so the walk
+            // reads the chain-only unspent index for this output's pending key, the same set the builder reads at every
+            // tip; its size is what stands, never what was ever created. a pending this transaction spends is a merge
+            // and keeps its signatures
+            std::set<CUTXORef> spentByThisTx;
+            for (auto &oneIn : tx.vin)
+            {
+                spentByThisTx.insert(CUTXORef(oneIn.prevout));
+            }
+            auto eraseSigners = [&newSigners, &currentFinalization](const CTransaction &priorTx, const CObjectFinalization &priorOF)
+            {
+                for (auto oneOut : priorOF.evidenceOutputs)
+                {
+                    COptCCParams eP;
+                    CNotaryEvidence priorEvidence;
+                    if (oneOut >= 0 &&
+                        oneOut < priorTx.vout.size() &&
+                        priorTx.vout[oneOut].scriptPubKey.IsPayToCryptoCondition(eP) &&
+                        eP.IsValid() &&
+                        eP.evalCode == EVAL_NOTARY_EVIDENCE &&
+                        eP.vData.size() &&
+                        (priorEvidence = CNotaryEvidence(eP.vData[0])).IsValid() &&
+                        (priorEvidence.output == currentFinalization.output ||
+                         (priorEvidence.output.hash.IsNull() &&
+                          priorTx.GetHash() == currentFinalization.output.hash &&
+                          priorEvidence.output.n == currentFinalization.output.n)))
                     {
-                        return state.Error("invalid evidence inputs");
+                        for (auto &oneNotarySig : priorEvidence.GetNotarySignatures())
+                        {
+                            for (auto &oneSig : oneNotarySig.signatures)
+                            {
+                                newSigners.erase(oneSig.first);
+                            }
+                        }
                     }
-                    auto &oneIn = tx.vin[oneInIdx];
-                    CUTXORef inputRef(oneIn.prevout);
-                    if (inputRef == currentFinalization.output)
+                }
+            };
+
+            // standing pendings indexed under this output's pending key
+            uint160 pendingKey = CCrossChainRPCData::GetConditionID(CObjectFinalization::ObjectFinalizationPendingKey(),
+                                                                    currentFinalization.output.hash,
+                                                                    currentFinalization.output.n);
+            std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue>> standingPendings;
+            GetAddressUnspent(pendingKey, CScript::P2IDX, standingPendings);
+            for (auto &onePending : standingPendings)
+            {
+                // the finalization object is in the index value's script; its evidence outputs resolve from the mempool or
+                // the UTXO set at no load, and from the block store only inside the per-transaction budget, so a planted
+                // pending's size never enters the cost and no honest pending is refused for cost: an output the budget
+                // cannot reach is skipped
+                CUTXORef priorRef(onePending.first.txhash, onePending.first.index);
+                COptCCParams priorP;
+                CObjectFinalization priorOF;
+                if (spentByThisTx.count(priorRef) ||
+                    !(onePending.second.script.IsPayToCryptoCondition(priorP) &&
+                    priorP.IsValid() &&
+                    priorP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                    priorP.vData.size() &&
+                    (priorOF = CObjectFinalization(priorP.vData[0])).IsValid()))
+                {
+                    continue;
+                }
+                std::set<int32_t> priorEvidenceOuts(priorOF.evidenceOutputs.begin(), priorOF.evidenceOutputs.end());
+                for (auto oneOut : priorEvidenceOuts)
+                {
+                    CTxOut evidenceOut;
+                    COptCCParams eP;
+                    CNotaryEvidence priorEvidence;
+                    if (oneOut >= 0 &&
+                        GetSpentOutput(COutPoint(priorRef.hash, oneOut), evidenceOut, PrecheckTxContext().parentLoads, MAX_PRECHECK_PARENT_LOADS) &&
+                        evidenceOut.scriptPubKey.IsPayToCryptoCondition(eP) &&
+                        eP.IsValid() &&
+                        eP.evalCode == EVAL_NOTARY_EVIDENCE &&
+                        eP.vData.size() &&
+                        (priorEvidence = CNotaryEvidence(eP.vData[0])).IsValid() &&
+                        (priorEvidence.output == currentFinalization.output ||
+                        (priorEvidence.output.hash.IsNull() &&
+                        priorRef.hash == currentFinalization.output.hash &&
+                        priorEvidence.output.n == currentFinalization.output.n)))
                     {
-                        return true;
+                        for (auto &oneNotarySig : priorEvidence.GetNotarySignatures())
+                        {
+                            for (auto &oneSig : oneNotarySig.signatures)
+                            {
+                                newSigners.erase(oneSig.first);
+                            }
+                        }
                     }
-                    CTransaction outTx;
-                    uint256 blockHash;
-                    COptCCParams outP;
-                    CObjectFinalization outOF;
-                    if (inputRef.GetOutputTransaction(outTx, blockHash) &&
-                        outTx.vout.size() > inputRef.n &&
-                        outTx.vout[inputRef.n].scriptPubKey.IsPayToCryptoCondition(outP) &&
-                        outP.IsValid() &&
-                        outP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
-                        outP.vData.size() &&
-                        (outOF = CObjectFinalization(outP.vData[0])).IsValid() &&
-                        ((outOF.output.hash.IsNull() &&
-                        outTx.GetHash() == currentFinalization.output.hash &&
-                        outOF.output.n == currentFinalization.output.n) ||
-                        (outOF.output == currentFinalization.output)) &&
-                        outOF.IsPending())
+                }
+            }
+
+            // a pending on the notarization's own transaction references its output with a null hash and is indexed
+            // under that form, so it is read from the notarization transaction already in hand
+            CCoins notarizationCoins;
+            if (pcoinsTip->GetCoins(currentFinalization.output.hash, notarizationCoins))
+            {
+                for (int ownOut = 0; ownOut < finalizedTx.vout.size(); ownOut++)
+                {
+                    COptCCParams ownP;
+                    CObjectFinalization ownOF;
+                    if (notarizationCoins.IsAvailable(ownOut) &&
+                        !spentByThisTx.count(CUTXORef(currentFinalization.output.hash, ownOut)) &&
+                        finalizedTx.vout[ownOut].scriptPubKey.IsPayToCryptoCondition(ownP) &&
+                        ownP.IsValid() &&
+                        ownP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                        ownP.vData.size() &&
+                        (ownOF = CObjectFinalization(ownP.vData[0])).IsValid() &&
+                        ownOF.IsPending() &&
+                        ownOF.output.hash.IsNull() &&
+                        ownOF.output.n == currentFinalization.output.n)
                     {
-                        return true;
+                        eraseSigners(finalizedTx, ownOF);
                     }
+                }
+            }
+            if (!newSigners.size())
+            {
+                return state.Error("pending finalization brings no notary signature that is not already pending for this notarization");
+            }
+        }
+
+        if (!hasSignature &&
+            (evidenceVec.size() || isAfterSecondCleanupStarts))
+        {
+            // declared evidence inputs must exist
+            for (auto oneInIdx : currentFinalization.evidenceInputs)
+            {
+                if (oneInIdx >= tx.vin.size())
+                {
+                    return state.Error("invalid evidence inputs");
+                }
+            }
+
+            // without a verified notary signature, a pending finalization of an existing output must spend that output
+            // or a pending finalization of it. any input counts, declared as evidence or not: the confirm path's
+            // intermediate transactions spend them without declaring evidence inputs
+            for (auto &oneIn : tx.vin)
+            {
+                CUTXORef inputRef(oneIn.prevout);
+                if (inputRef == currentFinalization.output)
+                {
+                    return true;
+                }
+                CTransaction outTx;
+                uint256 blockHash;
+                COptCCParams outP;
+                CObjectFinalization outOF;
+                if (inputRef.GetOutputTransaction(outTx, blockHash) &&
+                    outTx.vout.size() > inputRef.n &&
+                    outTx.vout[inputRef.n].scriptPubKey.IsPayToCryptoCondition(outP) &&
+                    outP.IsValid() &&
+                    outP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                    outP.vData.size() &&
+                    (outOF = CObjectFinalization(outP.vData[0])).IsValid() &&
+                    ((outOF.output.hash.IsNull() &&
+                      outTx.GetHash() == currentFinalization.output.hash &&
+                      outOF.output.n == currentFinalization.output.n) ||
+                     (outOF.output == currentFinalization.output)) &&
+                    outOF.IsPending())
+                {
+                    return true;
                 }
             }
             if (LogAcceptCategory("notarization") && LogAcceptCategory("verbose"))
@@ -13015,7 +14170,9 @@ bool ValidateFinalizeNotarization(struct CCcontract_info *cp, Eval* eval, const 
 
     // for now, auto notarization uses defined notaries. it can be updated later, while leaving those that
     // select notary confirm explicitly to remain on that protocol
-    if (curDef.notarizationProtocol == curDef.NOTARIZATION_NOTARY_CONFIRM || curDef.notarizationProtocol == curDef.NOTARIZATION_AUTO)
+    if (curDef.notarizationProtocol == curDef.NOTARIZATION_NOTARY_CONFIRM ||
+        curDef.notarizationProtocol == curDef.NOTARIZATION_NOTARY_CHAINID ||
+        curDef.notarizationProtocol == curDef.NOTARIZATION_AUTO)
     {
         // get the notarization this finalizes and its index output
         CTransaction notarizationTx;
@@ -13057,6 +14214,26 @@ bool ValidateFinalizeNotarization(struct CCcontract_info *cp, Eval* eval, const 
             return eval->Error("invalid-notarization");
         }
 
+        auto rejectsAncestorOf = [&cnd](const CUTXORef &rejected, const CUTXORef &descendant)
+        {
+            for (auto &oneFork : cnd.forks)
+            {
+                bool sawRejected = false;
+                for (auto oneIdx : oneFork)
+                {
+                    if (cnd.vtx[oneIdx].first == rejected)
+                    {
+                        sawRejected = true;
+                    }
+                    else if (sawRejected && cnd.vtx[oneIdx].first == descendant)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
         CObjectFinalization newFinalization;
         bool foundFinalization = false;
         for (int i = 0; i < tx.vout.size(); i++)
@@ -13073,7 +14250,9 @@ bool ValidateFinalizeNotarization(struct CCcontract_info *cp, Eval* eval, const 
                 p.vData.size() &&
                 (newFinalization = CObjectFinalization(p.vData[0])).IsValid() &&
                 newFinalization.currencyID == oldFinalization.currencyID &&
-                (newFinalization.IsConfirmed() || newFinalization.output == oldFinalization.output))
+                (newFinalization.IsConfirmed() ||
+                 newFinalization.output == oldFinalization.output ||
+                 (newFinalization.IsRejected() && rejectsAncestorOf(newFinalization.output, oldFinalization.output))))
             {
                 if (oldFinalization.IsConfirmed() && !newFinalization.IsConfirmed())
                 {

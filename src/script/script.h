@@ -372,6 +372,7 @@ private:
 
 CTxDestination TransferDestinationToDestination(const CTransferDestination &transferDest, CCurrencyDefinition::EProofProtocol addressProtocol=CCurrencyDefinition::EProofProtocol::PROOF_INVALID);
 CTxDestination GetCompatibleAuxDestination(const CTransferDestination &transferDest, CCurrencyDefinition::EProofProtocol addressProtocol);
+bool HasCompatibleDestination(const CTransferDestination &transferDest, CCurrencyDefinition::EProofProtocol addressProtocol);
 CTransferDestination DestinationToTransferDestination(const CTxDestination &dest);
 CTransferDestination IdentityToTransferDestination(const CIdentity &identity);
 CIdentity TransferDestinationToIdentity(const CTransferDestination &dest);
@@ -405,7 +406,7 @@ public:
     COptCCParams(uint8_t ver, uint8_t code, uint8_t _m, uint8_t _n, const std::vector<CTxDestination> &vkeys, const std::vector<std::vector<unsigned char>> &vdata) :
         version(ver), evalCode(code), m(_m), n(_n), vKeys(vkeys), vData(vdata) {}
 
-    COptCCParams(const std::vector<unsigned char> &vch);
+    COptCCParams(const std::vector<unsigned char> &vch, uint8_t v=0, uint8_t e=0, uint8_t _m=0, uint8_t _n=0);
 
     bool IsValid(bool strict=false, uint32_t nHeight=1) const;
 
@@ -417,7 +418,7 @@ public:
 
     bool IsInstantSpendOrUnspendable() const;
 
-    bool IsEvalPKOut() const;
+    bool IsEvalPKOut(bool exclusiveOnly=true) const;
 };
 
 // This is for STAKEGUARD2, which is versioned and enables staking the reserve of a reserve currency
@@ -441,7 +442,7 @@ public:
 
     CStakeInfo() : version(VERSION_INVALID), height(0), sourceHeight(0) {}
     CStakeInfo(uint32_t Height, uint32_t SourceHeight, const uint256 &UTXO, const uint256 &PrevHash, uint32_t Version=VERSION_CURRENT) :
-                version(Version), height(0), sourceHeight(0), utxo(UTXO), prevHash(PrevHash) {}
+                version(Version), height(Height), sourceHeight(SourceHeight), utxo(UTXO), prevHash(PrevHash) {}
     CStakeInfo(std::vector<unsigned char> vch);
 
     std::vector<unsigned char> AsVector() const;

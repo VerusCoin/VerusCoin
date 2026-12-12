@@ -191,7 +191,7 @@ unsigned int lwmaGetNextWorkRequired(const CBlockIndex* pindexLast, const CBlock
         // here to avoid potential overflow.
         if (isPBaaSHarden2 &&
             bnV9StartMap.count(ASSETCHAINS_CHAINID) &&
-            CConstVerusSolutionVector::Version(pindexNext->nSolution.nSolution()) < CActivationHeight::ACTIVATE_PBAAS_HARDEN2)
+            pindexNext->SolutionVersion() < CActivationHeight::ACTIVATE_PBAAS_HARDEN2)
         {
             bnTmp = bnV9StartMap[ASSETCHAINS_CHAINID];
         }
@@ -327,11 +327,9 @@ uint32_t lwmaGetNextPOSRequired(const CBlockIndex* pindexLast, const Consensus::
             return nProofOfStakeDefault;
         }
 
-        CBlockHeader hdr = pindexFirst->GetBlockHeader();
-
-        if (hdr.IsVerusPOSBlock())
+        if (pindexFirst->IsVerusPOSBlock())
         {
-            nBits = hdr.GetVerusPOSTarget();
+            nBits = pindexFirst->GetVerusPOSTarget();
             break;
         }
         pindexFirst = pindexFirst->pprev;
@@ -355,10 +353,9 @@ uint32_t lwmaGetNextPOSRequired(const CBlockIndex* pindexLast, const Consensus::
                 return nProofOfStakeDefault;
             }
 
-            CBlockHeader hdr = pindexFirst->GetBlockHeader();
-            if (hdr.IsVerusPOSBlock())
+            if (pindexFirst->IsVerusPOSBlock())
             {
-                nBits = hdr.GetVerusPOSTarget();
+                nBits = pindexFirst->GetVerusPOSTarget();
                 break;
             }
         }
@@ -547,16 +544,14 @@ CChainPower GetBlockProof(const CBlockIndex& block)
     if (fNegative || fOverflow || bnWorkTarget == 0)
         return CChainPower(0);
 
-    CBlockHeader header = block.GetBlockHeader();
-
     // if POS block, add stake
-    if (!Params().GetConsensus().NetworkUpgradeActive(block.GetHeight(), Consensus::UPGRADE_SAPLING) || !header.IsVerusPOSBlock())
+    if (!Params().GetConsensus().NetworkUpgradeActive(block.GetHeight(), Consensus::UPGRADE_SAPLING) || !block.IsVerusPOSBlock())
     {
         return CChainPower(0, bnStakeTarget, (~bnWorkTarget / (bnWorkTarget + 1)) + 1);
     }
     else
     {
-        bnStakeTarget.SetCompact(header.GetVerusPOSTarget(), &fNegative, &fOverflow);
+        bnStakeTarget.SetCompact(block.GetVerusPOSTarget(), &fNegative, &fOverflow);
         if (fNegative || fOverflow || bnStakeTarget == 0)
             return CChainPower(0);
         // as the nonce has a fixed definition for a POS block, add the random amount of "work" from the nonce, so there will

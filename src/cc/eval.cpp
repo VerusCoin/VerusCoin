@@ -28,12 +28,13 @@ Eval* EVAL_TEST = 0;
 struct CCcontract_info CCinfos[0x100];
 extern CCriticalSection smartTransactionCS;
 
-bool RunCCEval(const CC *cond, const CTransaction &tx, unsigned int nIn, bool fulfilled)
+bool RunCCEval(const CC *cond, const CTransaction &tx, unsigned int nIn, bool fulfilled, const CScript *pSpentScript)
 {
     EvalRef eval;
     bool out;
     {
         LOCK(smartTransactionCS);
+        eval->pSpentScript = pSpentScript;
         out = eval->Dispatch(cond, tx, nIn, fulfilled);
     }
 

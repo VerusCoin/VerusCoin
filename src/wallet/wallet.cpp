@@ -1002,15 +1002,33 @@ void CWallet::AddPendingSaplingMigrationTx(const CTransaction& tx) {
 
 void CWallet::SetBestChain(const CBlockLocator& loc)
 {
+    {
+        // a scan stopped by shutdown has saved the block it reached; no later save moves the position past it
+        LOCK(cs_wallet);
+        if (fScanInterrupted)
+        {
+            return;
+        }
+    }
     CWalletDB walletdb(strWalletFile);
     SetBestChainINTERNAL(walletdb, loc);
 }
 
 void CWallet::UpdatedBlockTip(const CBlockIndex *pindex)
 {
-    if (needsRescan)
+    if (needsRescan && !fRescanFailed)
     {
-        RescanWallet();      // takes its own LOCK2(cs_main, cs_wallet); caller holds nothing
+        try
+        {
+            RescanWallet();      // takes its own LOCK2(cs_main, cs_wallet); caller holds nothing
+        }
+        catch (const std::exception &e)
+        {
+            // the scan could not read a block. needsRescan stays set and is saved with the wallet's position, so the
+            // next start scans again. this run does not: every attempt would repeat the scan up to the same block
+            fRescanFailed = true;
+            LogPrintf("%s: wallet rescan failed and will be tried again at the next start: %s\n", __func__, e.what());
+        }
     }
 }
 
@@ -1261,18 +1279,34 @@ void CWallet::SyncMetaData(pair<typename TxSpendMap<T>::iterator, typename TxSpe
     for (typename TxSpendMap<T>::iterator it = range.first; it != range.second; ++it)
     {
         const uint256& hash = it->second;
-        int n = mapWallet[hash].nOrderPos;
+        auto mit = mapWallet.find(hash);
+        if (mit == mapWallet.end())
+        {
+            continue;
+        }
+        int n = mit->second.nOrderPos;
         if (n < nMinOrderPos)
         {
             nMinOrderPos = n;
-            copyFrom = &mapWallet[hash];
+            copyFrom = &mit->second;
         }
     }
+
+    if (!copyFrom)
+    {
+        return;
+    }
+
     // Now copy data from copyFrom to rest:
     for (typename TxSpendMap<T>::iterator it = range.first; it != range.second; ++it)
     {
         const uint256& hash = it->second;
-        CWalletTx* copyTo = &mapWallet[hash];
+        auto mit = mapWallet.find(hash);
+        if (mit == mapWallet.end())
+        {
+            continue;
+        }
+        CWalletTx* copyTo = &mit->second;
         if (copyFrom == copyTo) continue;
         copyTo->mapValue = copyFrom->mapValue;
         // mapSproutNoteData and mapSaplingNoteData not copied on purpose
@@ -2314,7 +2348,13 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
                         LogPrintf("%s: ERROR: could not create block proof for block %u\n", __func__, srcIndex);
                         return false;
                     }
-                    headerStream << CBlockHeaderProof(blockHeaderProof1, chainActive[proveBlockHeight]->GetBlockHeader());
+                    CBlockHeader entropyHeader1 = chainActive[proveBlockHeight]->GetBlockHeader();
+                    if (entropyHeader1.IsNull())
+                    {
+                        LogPrintf("%s: ERROR: could not read header of block %u for entropy component 1\n", __func__, proveBlockHeight);
+                        return false;
+                    }
+                    headerStream << CBlockHeaderProof(blockHeaderProof1, entropyHeader1);
                 }
 
                 if (posSourceInfo)
@@ -2336,7 +2376,13 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
                         chainActive.GetBlockProof(mmrView, blockHeaderProof2, secondBlockHeight); // repeat for debugging
                         return false;
                     }
-                    headerStream << CBlockHeaderProof(blockHeaderProof2, chainActive[secondBlockHeight]->GetBlockHeader());
+                    CBlockHeader entropyHeader2 = chainActive[secondBlockHeight]->GetBlockHeader();
+                    if (entropyHeader2.IsNull())
+                    {
+                        LogPrintf("%s: ERROR: could not read header of block %u for entropy component 2\n", __func__, secondBlockHeight);
+                        return false;
+                    }
+                    headerStream << CBlockHeaderProof(blockHeaderProof2, entropyHeader2);
                 }
 
                 std::vector<unsigned char> stx(headerStream.begin(), headerStream.end());
@@ -2398,9 +2444,8 @@ int32_t CWallet::VerusStakeTransaction(CBlock *pBlock, CMutableTransaction &txNe
             return 0;
         }
 
-        // send output to same destination as source, convert stakeguard into normal output, since
-        // that is a spendable output that only works in coinbases. preserve all recipients and
-        // min sigs
+        // send output to the same destination as the source. a stakeguard source becomes a normal output to its owner keys,
+        // without the guard key and with min sigs capped at the owner count; any other source script is copied unchanged
         if (p.evalCode == EVAL_STAKEGUARD)
         {
             // the stake output goes to the guard output's owners; the guard's own key is not one of them
@@ -3071,15 +3116,17 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pbl
                                 else
                                 {
                                     // now validate that from 1st to last, we have order correct
-                                    std::pair<CIdentityMapKey, CIdentityMapValue> *pCurID;
-                                    int i = 1;
-                                    for (pCurID = &firstInBlock; pCurID; i++)
+                                    // from the first entry, follow the spend chain and check the stored order. the walk
+                                    // ends at the last entry and never takes more steps than there are entries
+                                    std::pair<CIdentityMapKey, CIdentityMapValue> *pCurID = &firstInBlock;
+                                    for (int i = 1; pCurID && i <= (int)firstIDMap.size(); i++)
                                     {
                                         if (pCurID->first.blockOrder != i)
                                         {
-                                            LogPrint("%s - error: incorrect block order in entry %s\n", __func__, pCurID->second.txid.GetHex().c_str());
-                                            printf("%s - error: incorrect block order in entry %s\n", __func__, pCurID->second.txid.GetHex().c_str());
+                                            LogPrintf("%s - error: incorrect block order in entry %s\n", __func__, pCurID->second.txid.GetHex().c_str());
                                         }
+                                        auto nextIt = indexedByPrior.find(pCurID->second.txid);
+                                        pCurID = nextIt == indexedByPrior.end() ? nullptr : &nextIt->second;
                                     }
                                 }
                             }
@@ -3486,7 +3533,6 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pbl
                                         std::vector<CTxDestination> addresses;
                                         int minSigs;
                                         bool eraseTx = true;
-                                        int i = 0;
                                         uint256 hashTx = txidAndWtx.second.GetHash();
 
                                         // if we still have z-address notes on the transaction, don't delete
@@ -3506,8 +3552,10 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pbl
                                         }
 
                                         // look for a reason not to delete this tx or IDs it is sent to
-                                        for (auto txout : txidAndWtx.second.vout)
+                                        for (int i = 0; i < (int)txidAndWtx.second.vout.size(); i++)
                                         {
+                                            const CTxOut &txout = txidAndWtx.second.vout[i];
+
                                             // we only want to remove UTXOs that are sent to this ID, used to be ours, and are no longer cansign
                                             if (!txout.scriptPubKey.IsPayToCryptoCondition() || IsSpent(hashTx, i))
                                             {
@@ -3539,8 +3587,6 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pbl
                                                     }
                                                 }
                                             }
-
-                                            i++;
                                         }
                                         if (eraseTx)
                                         {
@@ -3702,6 +3748,17 @@ void CWallet::MarkAffectedTransactionsDirty(const CTransaction& tx)
     }
 }
 
+// removes the entries of one spend index that name one wallet transaction
+template <class SpendMap, class Key>
+static void EraseSpendEntries(SpendMap &spendMap, const Key &key, const uint256 &wtxid)
+{
+    auto range = spendMap.equal_range(key);
+    for (auto it = range.first; it != range.second;)
+    {
+        it = it->second == wtxid ? spendMap.erase(it) : std::next(it);
+    }
+}
+
 void CWallet::EraseFromWallet(const uint256 &hash)
 {
     if (!fFileBacked)
@@ -3709,8 +3766,42 @@ void CWallet::EraseFromWallet(const uint256 &hash)
     {
         LOCK(cs_wallet);
         uint256 hashIn = hash;
-        if (mapWallet.erase(hashIn))
+        auto it = mapWallet.find(hashIn);
+        if (it != mapWallet.end())
         {
+            // the spend indexes name only transactions the wallet holds
+            const CWalletTx &wtx = it->second;
+            for (const CTxIn &txin : wtx.vin)
+            {
+                EraseSpendEntries(mapTxSpends, txin.prevout, hashIn);
+            }
+            for (const JSDescription &jsdesc : wtx.vJoinSplit)
+            {
+                for (const uint256 &nullifier : jsdesc.nullifiers)
+                {
+                    EraseSpendEntries(mapTxSproutNullifiers, nullifier, hashIn);
+                }
+            }
+            for (const SpendDescription &spend : wtx.vShieldedSpend)
+            {
+                EraseSpendEntries(mapTxSaplingNullifiers, spend.nullifier, hashIn);
+            }
+            // nor do the maps from a nullifier to the note it spends
+            for (const auto &noteEntry : wtx.mapSproutNoteData)
+            {
+                if (noteEntry.second.nullifier)
+                {
+                    mapSproutNullifiersToNotes.erase(*noteEntry.second.nullifier);
+                }
+            }
+            for (const auto &noteEntry : wtx.mapSaplingNoteData)
+            {
+                if (noteEntry.second.nullifier)
+                {
+                    mapSaplingNullifiersToNotes.erase(*noteEntry.second.nullifier);
+                }
+            }
+            mapWallet.erase(it);
             CWalletDB(strWalletFile).EraseTx(hashIn);
         }
     }
@@ -3725,6 +3816,12 @@ void CWallet::RescanWallet()
         if (start)
             ScanForWalletTransactions(start, true);
         needsRescan = false;
+        {
+            // save the rebuilt note witnesses, their cache size, the cleared flag and the position in one write. after a
+            // scan stopped by shutdown this call writes nothing and the position that scan saved stands
+            LOCK(cs_main);
+            SetBestChain(chainActive.GetLocator());
+        }
         CWalletDB(strWalletFile).WriteNeedsRescan(false);
     }
 }
@@ -4733,6 +4830,14 @@ int CWallet::ScanForWalletTransactions(CBlockIndex* pindexStart, bool fUpdate)
         }
 
         ShowProgress(_("Rescanning..."), 100); // hide progress dialog in GUI
+    }
+    if (pindex)
+    {
+        // shutdown stopped the scan at pindex. save the block before it as the wallet's position, with the note
+        // witnesses as they stand, so the next start resumes there
+        CWalletDB walletdbPos(strWalletFile);
+        SetBestChainINTERNAL(walletdbPos, pindex->pprev ? chainActive.GetLocator(pindex->pprev) : CBlockLocator());
+        fScanInterrupted = true;
     }
     return ret;
 }
@@ -6203,6 +6308,19 @@ bool CWallet::SelectCoins(const CAmount& nTargetValue, set<pair<const CWalletTx*
     return retval;
 }
 
+// four times each value of a target, plus one cent of native. an entry that would wrap is held at the largest amount
+static CCurrencyValueMap ScanThreshold(const CCurrencyValueMap &target)
+{
+    const CAmount maxValue = std::numeric_limits<CAmount>::max() - CENT;
+    CCurrencyValueMap retVal = target;
+    for (auto &oneVal : retVal.valueMap)
+    {
+        oneVal.second = oneVal.second > maxValue / 4 ? maxValue : oneVal.second * 4;
+    }
+    retVal.valueMap[ASSETCHAINS_CHAINID] += CENT;
+    return retVal;
+}
+
 bool CWallet::SelectReserveUTXOs(const CCurrencyValueMap& targetValues,
                                  std::vector<std::pair<CUTXORef, CCurrencyValueMap>> &vCoins,
                                  std::map<CUTXORef, CCurrencyValueMap> &mapCoinsRet,
@@ -6238,7 +6356,7 @@ bool CWallet::SelectReserveUTXOs(const CCurrencyValueMap& targetValues,
 
     // currencies in the target that are satisfied x4 in the lower list
     std::set<uint160> satisfied_x4;
-    CCurrencyValueMap targetx4(nTotalTarget * 4 + nativeCent);
+    CCurrencyValueMap targetx4(ScanThreshold(nTotalTarget));
 
     for (int coinIdx = 0; coinIdx < vCoins.size(); coinIdx++)
     {
@@ -6434,7 +6552,7 @@ bool CWallet::SelectReserveUTXOs(const CCurrencyValueMap& targetValues,
 
     if (adjustedTarget != nTotalTarget)
     {
-        targetx4 = CCurrencyValueMap(adjustedTarget * 4 + nativeCent);
+        targetx4 = ScanThreshold(adjustedTarget);
     }
 
     // if we've satisfied all currency requirements with larger outputs that fit well, use what we have and be done
@@ -7215,7 +7333,20 @@ bool CWallet::CommitTransaction(CWalletTx& wtxNew, boost::optional<CReserveKey&>
 
             // Add tx to wallet, because if it has change it's also ours,
             // otherwise just for transaction history.
-            AddToWallet(wtxNew, false, pwalletdb);
+            bool fWasInWallet = mapWallet.count(wtxNew.GetHash()) != 0;
+            if (!AddToWallet(wtxNew, false, pwalletdb))
+            {
+                // the record could not be written, so nothing is sent. a record this call added is taken out of memory
+                // again: its inputs stay spendable and the periodic resend has nothing to relay
+                LogPrintf("CommitTransaction(): Error: transaction %s could not be written to the wallet\n", wtxNew.GetHash().GetHex());
+                if (fFileBacked)
+                    delete pwalletdb;
+                if (!fWasInWallet)
+                {
+                    EraseFromWallet(wtxNew.GetHash());
+                }
+                return false;
+            }
 
             // Notify that old coins are spent
             set<CWalletTx*> setCoins;

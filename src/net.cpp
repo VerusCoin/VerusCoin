@@ -66,6 +66,10 @@ namespace {
     const int MAX_OUTBOUND_CONNECTIONS = 5;
     const int MAX_INBOUND_FROMIP = 3;
 
+    // at full inbound slots, an address at MAX_INBOUND_FROMIP gives up its longest-connected peer to a new one of
+    // its own only after this many seconds, which is time for an address request to be answered several times over
+    const int64_t MIN_REPLACEABLE_INBOUND_AGE = 5 * 60;
+
     struct ListenSocket {
         SOCKET socket;
         bool whitelisted;
@@ -561,7 +565,8 @@ void CNode::CloseSocketDisconnect(bool sendShutDownSSL)
                     unsigned long err_code = 0;
                     if (sendShutDownSSL)
                     {
-                        tlsmanager.waitFor(SSL_SHUTDOWN, hSocket, ssl, (DEFAULT_CONNECT_TIMEOUT / 1000), err_code);
+                        // the close notice is sent if the socket can take it now; a close never waits on the peer
+                        tlsmanager.waitFor(SSL_SHUTDOWN, hSocket, ssl, 0, err_code);
                     }
                     SSL_free(ssl);
                     ssl = NULL;
@@ -1064,7 +1069,7 @@ public:
     }
 };
 
-static bool AttemptToEvictConnection(bool fPreferNewConnection) {
+static bool AttemptToEvictConnection(bool fPreferNewConnection, bool fDryRun = false) {
     std::vector<CNodeRef> vEvictionCandidates;
     {
         LOCK(cs_vNodes);
@@ -1082,18 +1087,50 @@ static bool AttemptToEvictConnection(bool fPreferNewConnection) {
 
     if (vEvictionCandidates.empty()) return false;
 
+    // An address holds inbound connections beyond MAX_INBOUND_FROMIP only while the slots are not needed. The
+    // address with the most of them loses its longest-connected one, which has had the most time to find other
+    // peers. Loopback is not counted.
+    {
+        std::map<CNetAddr, std::vector<CNodeRef> > mapByAddress;
+        BOOST_FOREACH(const CNodeRef &node, vEvictionCandidates) {
+            if (!node->addr.IsLocal())
+                mapByAddress[(CNetAddr)node->addr].push_back(node);
+        }
+        const std::vector<CNodeRef> *pMost = NULL;
+        for (auto &oneAddress : mapByAddress) {
+            if (oneAddress.second.size() > (size_t)MAX_INBOUND_FROMIP && (!pMost || oneAddress.second.size() > pMost->size()))
+                pMost = &oneAddress.second;
+        }
+        if (pMost) {
+            const CNodeRef *pOldest = &(*pMost)[0];
+            for (auto &oneNode : *pMost) {
+                if (oneNode->nTimeConnected < (*pOldest)->nTimeConnected)
+                    pOldest = &oneNode;
+            }
+            if (!fDryRun)
+                (*pOldest)->fDisconnect = true;
+            return true;
+        }
+    }
+
     // Protect connections with certain characteristics
 
     // Check version of eviction candidates and prioritize nodes which do not support network upgrade.
     std::vector<CNodeRef> vTmpEvictionCandidates;
-    int height;
+    // the socket thread does not wait for block validation: when the lock is busy, the preference for evicting
+    // peers that lack the next upgrade is skipped for this call
+    int height = -1;
     {
-        LOCK(cs_main);
-        height = chainActive.Height();
+        TRY_LOCK(cs_main, lockMain);
+        if (lockMain)
+            height = chainActive.Height();
     }
 
     const Consensus::Params& params = Params().GetConsensus();
-    auto nextEpoch = NextEpoch(height, params);
+    boost::optional<int> nextEpoch;
+    if (height >= 0)
+        nextEpoch = NextEpoch(height, params);
+
     if (nextEpoch) {
         auto idx = nextEpoch.get();
         int nActivationHeight = params.vUpgrades[idx].nActivationHeight;
@@ -1166,54 +1203,227 @@ static bool AttemptToEvictConnection(bool fPreferNewConnection) {
             return false;
 
     // Disconnect from the network group with the most connections
-    vEvictionCandidates[0]->fDisconnect = true;
+    if (!fDryRun)
+        vEvictionCandidates[0]->fDisconnect = true;
 
     return true;
 }
 
+// Finds room for one more inbound peer from addr. With slots free there is room. With the slots full, an address
+// that already holds MAX_INBOUND_FROMIP of them competes only with itself: its longest-connected peer, which has
+// had the most time to find other peers, gives way if it is at least MIN_REPLACEABLE_INBOUND_AGE old, and no peer
+// of another address is evicted for it. Any other address evicts by AttemptToEvictConnection. Addresses are
+// compared without their ports; whitelisted and loopback peers are not counted. With fDryRun nothing is marked
+// for disconnect and the result says whether room would be found.
+static bool MakeRoomForInbound(const CAddress &addr, bool whitelisted, bool fDryRun)
+{
+    bool fCountAddress = !whitelisted && !addr.IsLocal();
+    {
+        LOCK(cs_vNodes);
+        int nInbound = 0;
+        int nInboundThisIP = 0;
+        CNode *pOldestThisIP = NULL;
+        BOOST_FOREACH(CNode* pnode, vNodes)
+        {
+            if (!pnode->fInbound)
+                continue;
+            nInbound++;
+            if (fCountAddress && !pnode->fWhitelisted && !pnode->fDisconnect && (CNetAddr)pnode->addr == (CNetAddr)addr)
+            {
+                nInboundThisIP++;
+                if (!pOldestThisIP || pnode->nTimeConnected < pOldestThisIP->nTimeConnected)
+                    pOldestThisIP = pnode;
+            }
+        }
+
+        if (nInbound < nMaxConnections - MAX_OUTBOUND_CONNECTIONS)
+            return true;
+
+        if (nInboundThisIP >= MAX_INBOUND_FROMIP)
+        {
+            if (GetTime() - pOldestThisIP->nTimeConnected < MIN_REPLACEABLE_INBOUND_AGE)
+                return false;
+            if (!fDryRun)
+                pOldestThisIP->fDisconnect = true;
+            return true;
+        }
+    }
+    return AttemptToEvictConnection(whitelisted, fDryRun);
+}
+
+// A connection that has finished its handshake takes an inbound slot here. When the slots are full, room is made
+// for it only at this point, so a connection that never finishes its handshake costs no peer its slot.
+static void AddInboundNode(SOCKET hSocket, const CAddress &addr, bool whitelisted, SSL *ssl)
+{
+    if (!MakeRoomForInbound(addr, whitelisted, false))
+    {
+        LogPrint("net", "no inbound slot for %s - connection dropped (full)\n", addr.ToString());
+        if (ssl)
+        {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+        }
+        CloseSocket(hSocket);
+        return;
+    }
+
+    CNode* pnode = new CNode(hSocket, addr, "", true, ssl);
+    pnode->AddRef();
+    pnode->fWhitelisted = whitelisted;
+
+    LogPrint("net", "connection from %s accepted\n", addr.ToString());
+
+    {
+        LOCK(cs_vNodes);
+        vNodes.push_back(pnode);
+    }
+}
+
 #ifdef USE_TLS
 
-// Returns 1 if the peer opened with a TLS record (ClientHello), 0 if it opened with this chain's
-// message start (plaintext peer), -1 if nothing usable arrived before the timeout or the socket failed.
-static int PeekConnectionProtocol(SOCKET hSocket, int timeoutSec)
+// Returns 1 if the peer opened with a TLS record (ClientHello), 0 if it opened with this chain's message
+// start (plaintext peer), -1 if it sent neither or the socket failed, and 2 if too little has arrived to
+// tell. Never waits.
+static int PeekConnectionProtocol(SOCKET hSocket)
 {
     unsigned char buf[MESSAGE_START_SIZE];
-    int64_t deadline = GetTimeMillis() + (int64_t)timeoutSec * 1000;
-    while (true)
+    int n = recv(hSocket, (char *)buf, sizeof(buf), MSG_PEEK);
+    if (n >= (int)sizeof(buf))
     {
-        int n = recv(hSocket, (char *)buf, sizeof(buf), MSG_PEEK);
-        if (n >= (int)sizeof(buf))
-        {
-            if (memcmp(buf, Params().MessageStart(), sizeof(buf)) == 0)
-                return 0;
-            if (buf[0] == 0x16 && buf[1] == 0x03)
-                return 1;
-            return -1;                      // neither protocol
-        }
-        if (n == 0)
-            return -1;                      // peer closed
-        if (n < 0)
-        {
-            int nErr = WSAGetLastError();
-            if (nErr != WSAEWOULDBLOCK && nErr != WSAEINTR)
-                return -1;
-        }
-        int64_t remaining = deadline - GetTimeMillis();
-        if (remaining <= 0)
+        if (memcmp(buf, Params().MessageStart(), sizeof(buf)) == 0)
+            return 0;
+        if (buf[0] == 0x16 && buf[1] == 0x03)
+            return 1;
+        return -1;                      // neither protocol
+    }
+    if (n == 0)
+        return -1;                      // peer closed
+    if (n < 0)
+    {
+        int nErr = WSAGetLastError();
+        if (nErr != WSAEWOULDBLOCK && nErr != WSAEINTR)
             return -1;
-        if (n > 0)
+    }
+    return 2;
+}
+
+// An inbound connection between accept() and the end of protocol selection and the TLS handshake. Only the
+// socket handler thread touches the list. Every pass of that thread advances each entry once without waiting,
+// and an entry that has not finished by its deadline is closed, so a peer that connects and stalls holds up
+// no other peer.
+struct CPendingInbound
+{
+    SOCKET hSocket;
+    CAddress addr;
+    bool whitelisted;
+    int64_t nDeadline;          // GetTimeMillis() value at which an unfinished handshake is closed
+    bool fSelectProtocol;       // the peer's first bytes still decide between TLS and plaintext
+    SSL *ssl;                   // set once a TLS handshake has started
+};
+static std::list<CPendingInbound> lPendingInbound;
+static const size_t MAX_PENDING_INBOUND = 32;
+
+static void ClosePendingInbound(CPendingInbound &pending)
+{
+    if (pending.ssl)
+    {
+        SSL_free(pending.ssl);
+        pending.ssl = NULL;
+    }
+    CloseSocket(pending.hSocket);
+}
+
+// Moves one pending connection as far as it can go without waiting. Returns true when it is finished, either
+// added as a node or closed, and false while it still waits for the peer.
+static bool AdvancePendingInbound(CPendingInbound &pending)
+{
+    if (pending.fSelectProtocol)
+    {
+        // the client speaks first, so decide from what it sent rather than from a per-IP guess
+        int protocol = PeekConnectionProtocol(pending.hSocket);
+        if (protocol == 2)
         {
-            MilliSleep(10);                 // partial header, let the rest arrive
-            continue;
+            return false;
         }
-        struct timeval tv;
-        tv.tv_sec = std::min<int64_t>(remaining, 1000) / 1000;
-        tv.tv_usec = (std::min<int64_t>(remaining, 1000) % 1000) * 1000;
-        fd_set fdset;
-        FD_ZERO(&fdset);
-        FD_SET(hSocket, &fdset);
-        if (select(hSocket + 1, &fdset, NULL, NULL, &tv) < 0 && WSAGetLastError() != WSAEINTR)
-            return -1;
+        if (protocol < 0)
+        {
+            LogPrint("tls", "%s():%d - no usable protocol data from %s, closing\n", __func__, __LINE__, pending.addr.ToStringIP());
+            ClosePendingInbound(pending);
+            return true;
+        }
+        pending.fSelectProtocol = false;
+        if (protocol == 0)
+        {
+            if (GetBoolArg("-tlsenforcement", true) || GetArg("-tlsenforcement", "") == "1")
+            {
+                LogPrint("tls", "%s():%d - unencrypted connection from %s refused, TLS enforcement is on\n", __func__, __LINE__, pending.addr.ToStringIP());
+                ClosePendingInbound(pending);
+                return true;
+            }
+            LogPrintf("TLS: Connection from %s will be unencrypted\n", pending.addr.ToStringIP());
+            AddInboundNode(pending.hSocket, pending.addr, pending.whitelisted, NULL);
+            return true;
+        }
+    }
+
+    if (!pending.ssl)
+    {
+        pending.ssl = SSL_new(tls_ctx_server);
+        if (!pending.ssl || !SSL_set_fd(pending.ssl, pending.hSocket))
+        {
+            LogPrint("tls", "%s():%d - cannot start TLS for connection from %s\n", __func__, __LINE__, pending.addr.ToStringIP());
+            ClosePendingInbound(pending);
+            return true;
+        }
+    }
+
+    ERR_clear_error();
+    int ret = SSL_accept(pending.ssl);
+    if (ret != 1)
+    {
+        int sslErr = SSL_get_error(pending.ssl, ret);
+        if (sslErr == SSL_ERROR_WANT_READ || sslErr == SSL_ERROR_WANT_WRITE)
+        {
+            return false;
+        }
+        LogPrint("tls", "%s():%d - sslErr 0x%x, TLS accept from %s failed\n", __func__, __LINE__, sslErr, pending.addr.ToStringIP());
+        ClosePendingInbound(pending);
+        return true;
+    }
+
+    LogPrintf("TLS: connection from %s has been accepted (tlsv = %s 0x%04x / ssl = %s 0x%x ). Using cipher: %s\n",
+        pending.addr.ToString(), SSL_get_version(pending.ssl), SSL_version(pending.ssl), OpenSSL_version(OPENSSL_VERSION), OpenSSL_version_num(), SSL_get_cipher(pending.ssl));
+
+    // certificate validation is disabled by default
+    if (CNode::GetTlsValidate() && !ValidatePeerCertificate(pending.ssl))
+    {
+        LogPrintf ("TLS: ERROR: Wrong client certificate from %s. Connection will be closed.\n", pending.addr.ToString());
+        SSL_shutdown(pending.ssl);
+        ClosePendingInbound(pending);
+        return true;
+    }
+
+    AddInboundNode(pending.hSocket, pending.addr, pending.whitelisted, pending.ssl);
+    return true;
+}
+
+// Advances every pending inbound connection once and closes those past their deadline.
+static void ServicePendingInbound()
+{
+    int64_t nNow = GetTimeMillis();
+    for (auto it = lPendingInbound.begin(); it != lPendingInbound.end(); )
+    {
+        bool fDone = AdvancePendingInbound(*it);
+        if (!fDone && nNow >= it->nDeadline)
+        {
+            LogPrint("tls", "%s():%d - handshake from %s not finished before timeout, closing\n", __func__, __LINE__, it->addr.ToStringIP());
+            ClosePendingInbound(*it);
+            fDone = true;
+        }
+        if (fDone)
+            it = lPendingInbound.erase(it);
+        else
+            ++it;
     }
 }
 
@@ -1233,30 +1443,12 @@ static void AcceptConnection(const ListenSocket& hListenSocket) {
     socklen_t len = sizeof(sockaddr);
     SOCKET hSocket = accept(hListenSocket.socket, (struct sockaddr*)&sockaddr, &len);
     CAddress addr;
-    int nInbound = 0;
-    int nMaxInbound = nMaxConnections - MAX_OUTBOUND_CONNECTIONS;
 
     if (hSocket != INVALID_SOCKET)
         if (!addr.SetSockAddr((const struct sockaddr*)&sockaddr))
             LogPrintf("Warning: Unknown socket family\n");
 
     bool whitelisted = hListenSocket.whitelisted || CNode::IsWhitelistedRange(addr);
-    int nInboundThisIP = 0;
-
-    {
-        LOCK(cs_vNodes);
-        struct sockaddr_storage tmpsockaddr;
-        socklen_t tmplen = sizeof(sockaddr);
-        BOOST_FOREACH(CNode* pnode, vNodes)
-        {
-            if (pnode->fInbound)
-            {
-                nInbound++;
-                if (pnode->addr.GetSockAddr((struct sockaddr*)&tmpsockaddr, &tmplen) && (tmplen == len) && (memcmp(&sockaddr, &tmpsockaddr, tmplen) == 0))
-                    nInboundThisIP++;
-            }
-        }
-    }
 
     if (hSocket == INVALID_SOCKET)
     {
@@ -1280,20 +1472,31 @@ static void AcceptConnection(const ListenSocket& hListenSocket) {
         return;
     }
 
-    if (nInbound >= nMaxInbound)
+#ifdef USE_TLS
+    // one address has at most MAX_INBOUND_FROMIP connections in their handshake at a time, compared without
+    // ports. whitelisted and loopback peers are exempt
+    if (!whitelisted && !addr.IsLocal())
     {
-        if (!AttemptToEvictConnection(whitelisted)) {
-            // No connection to evict, disconnect the new connection
-            LogPrint("net", "failed to find an eviction candidate - connection dropped (full)\n");
+        int nPendingThisIP = 0;
+        for (auto &onePending : lPendingInbound)
+        {
+            if ((CNetAddr)onePending.addr == (CNetAddr)addr)
+                nPendingThisIP++;
+        }
+        if (nPendingThisIP >= MAX_INBOUND_FROMIP)
+        {
+            LogPrint("net", "too many unfinished connections from %s, connection refused\n", addr.ToString());
             CloseSocket(hSocket);
             return;
         }
     }
+#endif
 
-    if (nInboundThisIP >= MAX_INBOUND_FROMIP)
+    // when the inbound slots are full and this connection could take none of them, it is refused here, before its
+    // handshake, so the other side sees a failed connection and tries again as it always has
+    if (!MakeRoomForInbound(addr, whitelisted, true))
     {
-        // No connection to evict, disconnect the new connection
-        LogPrint("net", "too many connections from %s, connection refused\n", addr.ToString());
+        LogPrint("net", "no inbound slot for %s - connection dropped (full)\n", addr.ToString());
         CloseSocket(hSocket);
         return;
     }
@@ -1307,96 +1510,41 @@ static void AcceptConnection(const ListenSocket& hListenSocket) {
     setsockopt(hSocket, IPPROTO_TCP, TCP_NODELAY, (void*)&set, sizeof(int));
 #endif
 
-    SSL *ssl = NULL;
-
     SetSocketNonBlocking(hSocket, true);
 
 #ifdef USE_TLS
-    /* TCP connection is ready. Do server side SSL. */
+    bool fSelectProtocol = false;
     if (CNode::GetTlsFallbackNonTls())
     {
-        LogPrint("tls", "%s():%d - handling connection from %s\n", __func__, __LINE__,  addr.ToString());
-
-        bool bUseTLS = !GetBoolArg("-tlsdisable", false);
-        bool bTlsEnforcement = bUseTLS && (GetBoolArg("-tlsenforcement", true) || GetArg("-tlsenforcement", "") == "1");
-
-        if (bUseTLS)
-        {
-            // the client speaks first, so decide from what it sent rather than from a per-IP guess
-            int protocol = PeekConnectionProtocol(hSocket, DEFAULT_CONNECT_TIMEOUT / 1000);
-            if (protocol < 0)
-            {
-                LogPrint("tls", "%s():%d - no protocol data from %s before timeout, closing\n", __func__, __LINE__, addr.ToStringIP());
-                CloseSocket(hSocket);
-                return;
-            }
-            if (protocol == 0)
-            {
-                if (bTlsEnforcement)
-                {
-                    LogPrint("tls", "%s():%d - unencrypted connection from %s refused, TLS enforcement is on\n", __func__, __LINE__, addr.ToStringIP());
-                    CloseSocket(hSocket);
-                    return;
-                }
-                bUseTLS = false;
-            }
-        }
-
-        unsigned long err_code = 0;
-        if (bUseTLS)
-        {
-            ssl = tlsmanager.accept(hSocket, addr, err_code);
-            if (!ssl)
-            {
-                LogPrint("tls", "%s():%d - err_code %x, TLS accept from %s failed\n", __func__, __LINE__, err_code, addr.ToStringIP());
-                CloseSocket(hSocket);
-                return;
-            }
-        }
-        else
+        if (GetBoolArg("-tlsdisable", false))
         {
             LogPrintf("TLS: Connection from %s will be unencrypted\n", addr.ToStringIP());
-        }
-    }
-    else
-    {
-        unsigned long err_code = 0;
-        ssl = tlsmanager.accept( hSocket, addr, err_code);
-        if(!ssl)
-        {
-            LogPrint("tls", "%s():%d - err_code %x, failure accepting connection from %s\n",
-                __func__, __LINE__, err_code, addr.ToStringIP());
-            CloseSocket(hSocket);
+            AddInboundNode(hSocket, addr, whitelisted, NULL);
             return;
         }
+        fSelectProtocol = true;
     }
 
-    // certificate validation is disabled by default
-    if (CNode::GetTlsValidate())
+    // the handshake is finished by ServicePendingInbound, which never waits on the peer. the list is bounded,
+    // and when it is full the connection that has waited longest gives way
+    if (lPendingInbound.size() >= MAX_PENDING_INBOUND)
     {
-        if (ssl && !ValidatePeerCertificate(ssl))
-        {
-            LogPrintf ("TLS: ERROR: Wrong client certificate from %s. Connection will be closed.\n", addr.ToString());
-
-            SSL_shutdown(ssl);
-            CloseSocket(hSocket);
-            SSL_free(ssl);
-            return;
-        }
+        LogPrint("net", "too many unfinished inbound handshakes, dropping the oldest, from %s\n", lPendingInbound.front().addr.ToStringIP());
+        ClosePendingInbound(lPendingInbound.front());
+        lPendingInbound.pop_front();
     }
 
+    CPendingInbound pending;
+    pending.hSocket = hSocket;
+    pending.addr = addr;
+    pending.whitelisted = whitelisted;
+    pending.nDeadline = GetTimeMillis() + DEFAULT_CONNECT_TIMEOUT;
+    pending.fSelectProtocol = fSelectProtocol;
+    pending.ssl = NULL;
+    lPendingInbound.push_back(pending);
+#else
+    AddInboundNode(hSocket, addr, whitelisted, NULL);
 #endif // USE_TLS
-
-    CNode* pnode = new CNode(hSocket, addr, "", true, ssl);
-    pnode->AddRef();
-    pnode->fWhitelisted = whitelisted;
-
-    LogPrint("net", "connection from %s accepted\n", addr.ToString());
-
-    {
-        LOCK(cs_vNodes);
-        vNodes.push_back(pnode);
-    }
 }
 
 void ThreadSocketHandler()
@@ -1575,6 +1723,11 @@ void ThreadSocketHandler()
             }
         }
 
+#ifdef USE_TLS
+        // inbound connections still in their handshake
+        ServicePendingInbound();
+#endif
+
         //
         // Service each socket
         //
@@ -1628,7 +1781,6 @@ void ThreadSocketHandler()
         }
     }
 }
-
 
 void ThreadDNSAddressSeed()
 {
@@ -1738,6 +1890,7 @@ void ThreadOpenConnections()
 
     // Initiate network connections
     int64_t nStart = GetTime();
+    int64_t nLastSeedRetry = nStart;
     while (true)
     {
         ProcessOneShot();
@@ -1775,6 +1928,35 @@ void ThreadOpenConnections()
                     setConnected.insert(pnode->addr.GetGroup());
                     nOutbound++;
                 }
+            }
+        }
+
+        // a node that has had no outbound peer for two minutes asks its seed nodes for addresses again, and every
+        // two minutes after while that lasts. a one-shot that connected and lost its connection before the
+        // address reply is not queued again by ProcessOneShot
+        if (nOutbound > 0)
+        {
+            nLastSeedRetry = GetTime();
+        }
+        else if (GetTime() - nLastSeedRetry >= 120)
+        {
+            nLastSeedRetry = GetTime();
+
+            // the seeds are the startup nodes of the chain and, unless DNS seeding is off, one node of each DNS
+            // seed name. each is dialed once here as a one-shot and is not queued, so a seed that cannot be reached
+            // costs one attempt every two minutes and nothing between
+            std::vector<std::string> seedNodes = GetArgs("-seednode");
+            if (GetBoolArg("-dnsseed", true))
+            {
+                BOOST_FOREACH(const CDNSSeedData &seed, Params().DNSSeeds())
+                    seedNodes.push_back(seed.host);
+            }
+            BOOST_FOREACH(const std::string &strDest, seedNodes)
+            {
+                CAddress addrSeed;
+                CSemaphoreGrant grantSeed(*semOutbound, true);
+                if (grantSeed)
+                    OpenNetworkConnection(addrSeed, &grantSeed, strDest.c_str(), true);
             }
         }
 
@@ -1911,7 +2093,7 @@ bool OpenNetworkConnection(const CAddress& addrConnect, CSemaphoreGrant *grantOu
         if (!pnode)
         {
             string strDest;
-            int port;
+            int port = 0;
 
             if (!pszDest)
                 strDest = addrConnect.ToStringIP();
@@ -2265,6 +2447,13 @@ bool StopNode()
             pnode->CloseSocketDisconnect(false);
     }
 
+#ifdef USE_TLS
+    // unfinished inbound handshakes hold a socket and TLS state as well
+    for (auto &onePending : lPendingInbound)
+        ClosePendingInbound(onePending);
+    lPendingInbound.clear();
+#endif
+
     if (fAddressesInitialized)
     {
         DumpAddresses();
@@ -2610,7 +2799,8 @@ CNode::~CNode()
         if (ssl)
         {
             unsigned long err_code = 0;
-            tlsmanager.waitFor(SSL_SHUTDOWN, hSocket, ssl, (DEFAULT_CONNECT_TIMEOUT / 1000), err_code);
+            // the close notice is sent if the socket can take it now; a close never waits on the peer
+            tlsmanager.waitFor(SSL_SHUTDOWN, hSocket, ssl, 0, err_code);
 
             SSL_free(ssl);
             ssl = NULL;

@@ -749,7 +749,7 @@ int TLSManager::threadSocketHandler(CNode* pnode, fd_set& fdsetRecv, fd_set& fds
                         if (nRet != SSL_ERROR_WANT_READ && nRet != SSL_ERROR_WANT_WRITE) // SSL_read() operation has to be repeated because of SSL_ERROR_WANT_READ or SSL_ERROR_WANT_WRITE (https://wiki.openssl.org/index.php/Manual:SSL_read(3)#NOTES)
                         {
                             if (!pnode->fDisconnect)
-                                LogPrintf("TSL: ERROR: SSL_read %s\n", ERR_error_string(nRet, NULL));
+                                LogPrint("net", "TLS: SSL_read from peer=%d ended with SSL error %d\n", pnode->GetId(), nRet);
 
                             if (nRet == SSL_ERROR_SYSCALL || nRet == SSL_ERROR_SSL) {
                                 pnode->CloseSocketDisconnect(false);

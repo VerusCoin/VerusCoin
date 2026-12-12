@@ -98,6 +98,9 @@ class Eval
 public:
     CValidationState state;
 
+    // the script of the output being spent, when the caller holds it; null otherwise
+    const CScript *pSpentScript = nullptr;
+
     bool Invalid(std::string s) { return state.Invalid(false, 0, s); }
     bool Error(std::string s) { return state.Error(s); }
     bool Valid() { return true; }
@@ -133,14 +136,14 @@ public:
 
 
 
-bool RunCCEval(const CC *cond, const CTransaction &tx, unsigned int nIn, bool fulfilled);
+bool RunCCEval(const CC *cond, const CTransaction &tx, unsigned int nIn, bool fulfilled, const CScript *pSpentScript=nullptr);
 
 
 /*
  * Virtual machine to use in the case of on-chain app evaluation
  */
 class AppVM
-{ 
+{
 public:
     /*
      * in:  header   - paramters agreed upon by all players
@@ -191,7 +194,7 @@ public:
     }
 
     ADD_SERIALIZE_METHODS;
-    
+
     template <typename Stream, typename Operation>
     inline void SerializationOp(Stream& s, Operation ser_action) {
         READWRITE(VARINT(nIndex));

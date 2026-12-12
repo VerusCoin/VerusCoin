@@ -349,6 +349,8 @@ bool ValidateMatchingStake(const CTransaction &ccTx, uint32_t voutNum, const CTr
                          ccp.version < ccp.VERSION_V3 &&
                          ccp.IsValid() &&
                          ccp.vData.size() >= 3 &&
+                         ccp.vData[0].size() == 32 &&
+                         ccp.vData[1].size() == 32 &&
                          ccp.vData[2].size() <= 4)
                 {
                     hw << stakeTx.vin[0].prevout.hash;

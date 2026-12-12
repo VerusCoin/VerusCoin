@@ -84,7 +84,7 @@ CC* GetCryptoCondition(CScript const& scriptSig)
     auto pc = scriptSig.begin();
     opcodetype opcode;
     std::vector<unsigned char> ffbin;
-    if (scriptSig.GetOp(pc, opcode, ffbin))
+    if (scriptSig.GetOp(pc, opcode, ffbin) && ffbin.size())
         return cc_readFulfillmentBinary((uint8_t*)ffbin.data(), ffbin.size()-1);
     return nullptr;
 }

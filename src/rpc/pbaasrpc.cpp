@@ -4065,6 +4065,42 @@ UniValue listcurrencies(const UniValue& params, bool fHelp)
     return ret;
 }
 
+// the output of one reserve transfer index entry: from the transfer cache, then from the UTXO set, then from the
+// block store. entries of one transaction are adjacent in the index, so the caller keeps the last transaction read
+// and a transaction is read once per walk. cs_main must be held
+static bool GetIndexedTransferOutput(const uint256 &txHash, uint32_t outNum, CTxOut &txOut, CTransaction &lastSource, uint256 &lastSourceHash)
+{
+    AssertLockHeld(cs_main);
+    std::tuple<uint256, CInputDescriptor, CReserveTransfer> cacheValue;
+    if (reserveTransferCache.Get({txHash, outNum}, cacheValue))
+    {
+        txOut = CTxOut(std::get<1>(cacheValue).nValue, std::get<1>(cacheValue).scriptPubKey);
+        return true;
+    }
+    const CCoins *coins = pcoinsTip->AccessCoins(txHash);
+    if (coins && coins->IsAvailable(outNum))
+    {
+        txOut = coins->vout[outNum];
+        return true;
+    }
+    if (lastSourceHash != txHash)
+    {
+        uint256 blkHash;
+        lastSourceHash.SetNull();
+        if (!myGetTransaction(txHash, lastSource, blkHash))
+        {
+            return false;
+        }
+        lastSourceHash = txHash;
+    }
+    if (outNum >= lastSource.vout.size())
+    {
+        return false;
+    }
+    txOut = lastSource.vout[outNum];
+    return true;
+}
+
 // returns all chain transfer outputs, both spent and unspent between a specific start and end block with an optional chainFilter. if the chainFilter is not
 // NULL, only transfers to that system are returned
 bool GetChainTransfers(multimap<uint160, std::pair<CInputDescriptor, CReserveTransfer>> &inputDescriptors, uint160 chainFilter, int start, int end, uint32_t flags)
@@ -4090,21 +4126,21 @@ bool GetChainTransfers(multimap<uint160, std::pair<CInputDescriptor, CReserveTra
     }
     else
     {
+        CTransaction lastSource;
+        uint256 lastSourceHash;
         for (auto it = addressIndex.begin(); it != addressIndex.end(); it++)
         {
-            CTransaction ntx;
-            uint256 blkHash;
-
             if (it->first.spending)
             {
                 continue;
             }
 
-            if (myGetTransaction(it->first.txhash, ntx, blkHash))
+            CTxOut rtOut;
+            if (GetIndexedTransferOutput(it->first.txhash, it->first.index, rtOut, lastSource, lastSourceHash))
             {
                 COptCCParams p, m;
                 CReserveTransfer rt;
-                if (ntx.vout[it->first.index].scriptPubKey.IsPayToCryptoCondition(p) &&
+                if (rtOut.scriptPubKey.IsPayToCryptoCondition(p) &&
                     p.evalCode == EVAL_RESERVE_TRANSFER &&
                     p.vData.size() > 1 && (rt = CReserveTransfer(p.vData[0])).IsValid() &&
                     (m = COptCCParams(p.vData[1])).IsValid() &&
@@ -4112,7 +4148,7 @@ bool GetChainTransfers(multimap<uint160, std::pair<CInputDescriptor, CReserveTra
                     (rt.flags & flags) == flags)
                 {
                     inputDescriptors.insert(make_pair(((rt.flags & rt.IMPORT_TO_SOURCE) ? rt.FirstCurrency() : rt.destCurrencyID),
-                                                make_pair(CInputDescriptor(ntx.vout[it->first.index].scriptPubKey, ntx.vout[it->first.index].nValue, CTxIn(COutPoint(it->first.txhash, it->first.index))),
+                                                make_pair(CInputDescriptor(rtOut.scriptPubKey, rtOut.nValue, CTxIn(COutPoint(it->first.txhash, it->first.index))),
                                                             rt)));
                 }
 
@@ -4238,13 +4274,13 @@ bool GetChainTransfersUnspentBy(std::multimap<std::pair<uint32_t, uint160>, std:
             printf("addressIndex.size(): %zu, start: %u, end: %u\n", addressIndex.size(), start, end);
         }
 
+        CTransaction lastSource;
+        uint256 lastSourceHash;
+
         // This call does not include outputs that were mined in as spent at the
         // end height requested
         for (auto it = addressIndex.begin(); it != addressIndex.end(); it++)
         {
-            CTransaction ntx;
-            uint256 blkHash;
-
             if (it->first.spending)
             {
                 continue;
@@ -4281,31 +4317,33 @@ bool GetChainTransfersUnspentBy(std::multimap<std::pair<uint32_t, uint160>, std:
             }
             else if (!inCache)
             {
-                if (myGetTransaction(it->first.txhash, ntx, blkHash))
+                CTxOut rtOut;
+                if (GetIndexedTransferOutput(it->first.txhash, it->first.index, rtOut, lastSource, lastSourceHash))
                 {
-                    if (mevCheckTrigger)
-                    {
-                        printf("got tx: %s\n", it->first.txhash.GetHex().c_str());
-                    }
-
                     COptCCParams p, m;
                     CReserveTransfer rt;
-                    if (ntx.vout[it->first.index].scriptPubKey.IsPayToCryptoCondition(p) &&
+                    if (rtOut.scriptPubKey.IsPayToCryptoCondition(p) &&
                         p.evalCode == EVAL_RESERVE_TRANSFER &&
                         p.vData.size() > 1 && (rt = CReserveTransfer(p.vData[0])).IsValid() &&
-                        (m = COptCCParams(p.vData[1])).IsValid() &&
-                        (nofilter || rt.GetImportCurrency() == chainFilter) &&
-                        (rt.flags & flags) == flags)
+                        (m = COptCCParams(p.vData[1])).IsValid())
                     {
-                        if (mevCheckTrigger)
-                        {
-                            printf("unspent 1 w/o cache of currency: %s\n", EncodeDestination(CIdentityID(rt.GetImportCurrency())).c_str());
-                        }
-                        inputDescriptors.insert(std::make_pair(std::make_pair(it->first.blockHeight, (rt.flags & rt.IMPORT_TO_SOURCE) ? rt.FirstCurrency() : rt.destCurrencyID),
-                                                    std::make_pair(CInputDescriptor(ntx.vout[it->first.index].scriptPubKey, ntx.vout[it->first.index].nValue, CTxIn(COutPoint(it->first.txhash, it->first.index))),
-                                                                rt)));
+                        CInputDescriptor rtInput(rtOut.scriptPubKey, rtOut.nValue, CTxIn(COutPoint(it->first.txhash, it->first.index)));
 
-                        reserveTransferCache.Put({it->first.txhash, (uint32_t)it->first.index}, {blkHash, CInputDescriptor(ntx.vout[it->first.index].scriptPubKey, ntx.vout[it->first.index].nValue, CTxIn(COutPoint(it->first.txhash, it->first.index))), rt});
+                        // cached whatever the filter, so the walk for another currency does not resolve it again
+                        if (it->first.blockHeight > 0 && it->first.blockHeight <= chainActive.Height())
+                        {
+                            reserveTransferCache.Put({it->first.txhash, (uint32_t)it->first.index}, {chainActive[it->first.blockHeight]->GetBlockHash(), rtInput, rt});
+                        }
+                        if ((nofilter || rt.GetImportCurrency() == chainFilter) &&
+                            (rt.flags & flags) == flags)
+                        {
+                            if (mevCheckTrigger)
+                            {
+                                printf("unspent 1 w/o cache of currency: %s\n", EncodeDestination(CIdentityID(rt.GetImportCurrency())).c_str());
+                            }
+                            inputDescriptors.insert(std::make_pair(std::make_pair(it->first.blockHeight, (rt.flags & rt.IMPORT_TO_SOURCE) ? rt.FirstCurrency() : rt.destCurrencyID),
+                                                                   std::make_pair(rtInput, rt)));
+                        }
                     }
                     else if (mevCheckTrigger)
                     {
@@ -4415,23 +4453,24 @@ bool GetChainTransfersBetween(std::multimap<std::pair<uint32_t, uint160>, std::p
     }
     else
     {
+        CTransaction lastSource;
+        uint256 lastSourceHash;
+
         // This call does not include outputs that were mined in as spent at the
         // end height requested
         for (auto it = addressIndex.begin(); it != addressIndex.end(); it++)
         {
-            CTransaction ntx;
-            uint256 blkHash;
-
             if (it->first.spending)
             {
                 continue;
             }
 
-            if (myGetTransaction(it->first.txhash, ntx, blkHash))
+            CTxOut rtOut;
+            if (GetIndexedTransferOutput(it->first.txhash, it->first.index, rtOut, lastSource, lastSourceHash))
             {
                 COptCCParams p, m;
                 CReserveTransfer rt;
-                if (ntx.vout[it->first.index].scriptPubKey.IsPayToCryptoCondition(p) &&
+                if (rtOut.scriptPubKey.IsPayToCryptoCondition(p) &&
                     p.evalCode == EVAL_RESERVE_TRANSFER &&
                     p.vData.size() > 1 && (rt = CReserveTransfer(p.vData[0])).IsValid() &&
                     (m = COptCCParams(p.vData[1])).IsValid() &&
@@ -4439,7 +4478,7 @@ bool GetChainTransfersBetween(std::multimap<std::pair<uint32_t, uint160>, std::p
                     (rt.flags & flags) == flags)
                 {
                     inputDescriptors.insert(std::make_pair(std::make_pair(it->first.blockHeight, (rt.flags & rt.IMPORT_TO_SOURCE) ? rt.FirstCurrency() : rt.destCurrencyID),
-                                                std::make_pair(CInputDescriptor(ntx.vout[it->first.index].scriptPubKey, ntx.vout[it->first.index].nValue, CTxIn(COutPoint(it->first.txhash, it->first.index))),
+                                                std::make_pair(CInputDescriptor(rtOut.scriptPubKey, rtOut.nValue, CTxIn(COutPoint(it->first.txhash, it->first.index))),
                                                                rt)));
                 }
 
@@ -6827,7 +6866,6 @@ CAmount GetNecessaryAmountForConversion(const CCurrencyDefinition &destSystem,
     rt.reserveValues.valueMap[sourceID] = cbState.ReserveToNativeRaw(destAmount, reversePrices.valueMap[sourceID]);
 
     std::vector<CReserveTransfer> exportObjects({rt});
-    CAmount errorCorrection = 0;
     CAmount lastError = INT64_MAX;
     CAmount nextError = 0;
 
@@ -6837,6 +6875,18 @@ CAmount GetNecessaryAmountForConversion(const CCurrencyDefinition &destSystem,
         state.Error("Price too high");
         return 0;
     }
+
+    // a reserve pays out less than it holds at any input, and the first estimate must be an amount
+    if ((cbState.GetID() != destID && destAmount >= cbState.reserves[curMap[destID]]) ||
+        exportObjects.back().reserveValues.valueMap[sourceID] < 0)
+    {
+        state.Error("Amount is not available from this converter");
+        return 0;
+    }
+
+    // each pass closes the shortfall by the share of the destination reserve that is left after the
+    // conversion, so 500 passes reach any amount up to about 95% of a reserve
+    int searchPasses = 0;
 
     do
     {
@@ -6924,6 +6974,13 @@ CAmount GetNecessaryAmountForConversion(const CCurrencyDefinition &destSystem,
         if (nextError > 0)
         {
             nextError = newState.ReserveToNativeRaw(nextError, reversePrices.valueMap[sourceID]);
+            if (nextError < 0 ||
+                nextError >= INT64_MAX - startingInput ||
+                ++searchPasses > 500)
+            {
+                state.Error("Amount is not available from this converter");
+                return 0;
+            }
             if (!nextError || nextError == lastError)
             {
                 nextError++;
@@ -12434,6 +12491,7 @@ UniValue sendcurrency(const UniValue& params, bool fHelp)
 
                         // determine required fees
                         CAmount requiredFees;
+                        CAmount nextLegFeeInGatewayCur = 0;
                         if (feeConversionPrices.valueMap.count(feeCurrencyID))
                         {
                             reversePriceInFeeCur = feeConversionPrices.valueMap[feeCurrencyID];
@@ -12464,6 +12522,9 @@ UniValue sendcurrency(const UniValue& params, bool fHelp)
                             {
                                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee calculation overflow 1");
                             }
+
+                            nextLegFeeInGatewayCur = adjustedFees;
+
                             // get source price for export and dest price for import to ensure we have enough fee currency
                             requiredFees =
                                 CCurrencyState::ReserveToNativeRaw(adjustedFees, reversePriceInFeeCur);
@@ -12480,6 +12541,9 @@ UniValue sendcurrency(const UniValue& params, bool fHelp)
                             {
                                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee calculation overflow 3");
                             }
+
+                            nextLegFeeInGatewayCur = adjustedFees;
+
                             requiredFees = CCurrencyState::ReserveToNativeRaw(adjustedFees, reversePriceInFeeCur);
                             if (requiredFees < 0)
                             {
@@ -12493,6 +12557,9 @@ UniValue sendcurrency(const UniValue& params, bool fHelp)
                             {
                                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Fee calculation overflow 5");
                             }
+
+                            nextLegFeeInGatewayCur = adjustedFees;
+
                             requiredFees = CCurrencyState::ReserveToNativeRaw(adjustedFees, reversePriceInFeeCur);
                             if (requiredFees < 0)
                             {
@@ -12554,6 +12621,16 @@ UniValue sendcurrency(const UniValue& params, bool fHelp)
                                 (!currencyMap.count(feeCurrencyID) && feeCurrencyID != convertToCurrencyID))
                             {
                                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Local converter cannot convert " + feeCurrencyDef.name + " to " + destSystemDef.name + ".");
+                            }
+
+                            // the next-leg fee is bought from the converter's reserve of the gateway currency when the transfer is
+                            // imported, at the price the whole import clears at. sized at the last price plus the buffer above, it
+                            // falls short once it is a large part of that reserve, and the transfer is then paid out on this chain
+                            if (feeCurrencyID != dest.gatewayID &&
+                                !cnd.vtx[cnd.lastConfirmed].second.currencyState.IsPrelaunch() &&
+                                nextLegFeeInGatewayCur > cnd.vtx[cnd.lastConfirmed].second.currencyState.reserves[currencyMap[dest.gatewayID]] / 10)
+                            {
+                                throw JSONRPCError(RPC_INVALID_PARAMETER, "The converter's reserve of " + destSystemDef.name + " is too small to convert this transfer's fee. Pay the fee in " + destSystemDef.name + " with \"feecurrency\".");
                             }
 
                             dest.fees = requiredFees;

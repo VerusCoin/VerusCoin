@@ -59,7 +59,7 @@ bool CBlockIndex::GetRawVerusPOSHash(uint256 &ret) const
     //                          )
     //    hashWriter << height;
     //    return hashWriter.GetHash();
-    ret = CBlockHeader::GetRawVerusPOSHash(nVersion, CConstVerusSolutionVector::Version(nSolution.nSolution()), ASSETCHAINS_MAGIC, nNonce, GetHeight());
+    ret = CBlockHeader::GetRawVerusPOSHash(nVersion, SolutionVersion(), ASSETCHAINS_MAGIC, nNonce, GetHeight());
     return true;
 }
 
@@ -275,8 +275,7 @@ CPartialTransactionProof CChain::GetPreHeaderProof(const CBlock &block, uint32_t
     uint256 entropyHash;
     if (block.IsAdvancedHeader() != 0)
     {
-        std::vector<unsigned char> nSol((*this)[blockHeight]->nSolution.nSolution());
-        bool posEntropyInfo = CVerusSolutionVector(nSol).Version() >= CActivationHeight::ACTIVATE_PBAAS;
+        bool posEntropyInfo = (*this)[blockHeight]->SolutionVersion() >= CActivationHeight::ACTIVATE_PBAAS;
 
         if (posEntropyInfo)
         {
@@ -440,4 +439,14 @@ void CBlockIndex::BuildSkip()
         //printf("building skip - current:\n%s\nprev:\n%s\n", ToString().c_str(), pprev->ToString().c_str());
         pskip = pprev->GetAncestor(GetSkipHeight(GetHeight()));
     }
+}
+
+CBlockHeader CBlockIndex::GetBlockHeader() const
+{
+    CBlockHeader block = GetBlockHeaderPrefix();
+    if (!nSolution.WholeSolution(block.nSolution) && !ReadBlockIndexSolution(this, block.nSolution))
+    {
+        block.SetNull();
+    }
+    return block;
 }

@@ -160,6 +160,9 @@ static const BlockStatus BLOCK_VALID_CONSENSUS = BLOCK_VALID_SCRIPTS;
 
 class CBlockIndex;
 
+// the whole solution of an entry that holds only its prefix (main.cpp)
+bool ReadBlockIndexSolution(const CBlockIndex *pindex, std::vector<unsigned char> &solution);
+
 // This class provides an accumulator for both the chainwork and the chainPOS value
 // CChainPower's can be compared, and the comparison ensures that work and proof of stake power
 // are both used equally to determine which chain has the most work. This makes an attack
@@ -285,7 +288,8 @@ public:
     //! (memory only) PoS-format headers under this block accepted from headers messages and still without a body
     enum {
         POS_DATALESS_COUNTED = 1,
-        POS_DATALESS_DEFERRED = 2
+        POS_DATALESS_DEFERRED = 2,
+        SOLUTION_STORED = 4                 // the block index database holds a record of this entry with its whole solution
     };
     uint16_t nDatalessPosChildren;
     uint8_t statusFlags;
@@ -436,7 +440,8 @@ public:
         return ret;
     }
 
-    CBlockHeader GetBlockHeader() const
+    // the standard fields and the solution's prefix: all that the header's stake, version and MMR root accessors read
+    CBlockHeader GetBlockHeaderPrefix() const
     {
         CBlockHeader block;
         block.nVersion       = nVersion;
@@ -447,8 +452,16 @@ public:
         block.nTime          = nTime;
         block.nBits          = nBits;
         block.nNonce         = nNonce;
-        block.nSolution      = nSolution.nSolution();
+        block.nSolution      = nSolution.Prefix();
         return block;
+    }
+
+    // the whole header. null when the solution is not resident and cannot be read back; the node is then stopping
+    CBlockHeader GetBlockHeader() const;
+
+    uint32_t SolutionVersion() const
+    {
+        return CConstVerusSolutionVector::Version(nSolution.Prefix());
     }
 
     uint256 GetBlockHash() const
@@ -515,14 +528,22 @@ public:
     CBlockIndex* GetAncestor(int height);
     const CBlockIndex* GetAncestor(int height) const;
 
+    // the stake target and the stake test read the nonce and the version only
+    // if this is ever to become a stricter check, the values used must be kept in sync
     int32_t GetVerusPOSTarget() const
     {
-        return GetBlockHeader().GetVerusPOSTarget();
+        CBlockHeader bh;
+        bh.nVersion = nVersion;
+        bh.nNonce = nNonce;
+        return bh.GetVerusPOSTarget();
     }
 
     bool IsVerusPOSBlock() const
     {
-        return GetBlockHeader().IsVerusPOSBlock();
+        CBlockHeader bh;
+        bh.nVersion = nVersion;
+        bh.nNonce = nNonce;
+        return bh.IsVerusPOSBlock();
     }
 
     bool GetRawVerusPOSHash(uint256 &ret) const;
@@ -532,7 +553,7 @@ public:
     {
         if (nVersion == CBlockHeader::VERUS_V2)
         {
-            CPBaaSSolutionDescriptor descr = CConstVerusSolutionVector::GetDescriptor((nSolution.nSolution()));
+            CPBaaSSolutionDescriptor descr = CConstVerusSolutionVector::GetDescriptor((nSolution.Prefix()));
             if (descr.version >= CActivationHeight::ACTIVATE_PBAAS)
             {
                 return descr.hashBlockMMRRoot;
@@ -545,7 +566,7 @@ public:
     {
         if (nVersion == CBlockHeader::VERUS_V2)
         {
-            CPBaaSSolutionDescriptor descr = CConstVerusSolutionVector::GetDescriptor(nSolution.nSolution());
+            CPBaaSSolutionDescriptor descr = CConstVerusSolutionVector::GetDescriptor(nSolution.Prefix());
             if (descr.version >= CActivationHeight::ACTIVATE_PBAAS)
             {
                 return descr.hashPrevMMRRoot;
@@ -581,7 +602,7 @@ public:
     {
         if (nVersion == CBlockHeader::VERUS_V2)
         {
-            return CConstVerusSolutionVector::Version(nSolution.nSolution()) >= CActivationHeight::ACTIVATE_PBAAS_HARDEN1;
+            return SolutionVersion() >= CActivationHeight::ACTIVATE_PBAAS_HARDEN1;
         }
         return 0;
     }
@@ -589,14 +610,14 @@ public:
     // a block carrying solution version 9 or later; its chain power compares with the stake term live
     bool IsStakeWeightedPower() const
     {
-        return nVersion == CBlockHeader::VERUS_V2 && CConstVerusSolutionVector::Version(nSolution.nSolution()) >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
+        return nVersion == CBlockHeader::VERUS_V2 && SolutionVersion() >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
     }
 
     bool HasDoubleCappedTransactionMap() const
     {
         if (nVersion == CBlockHeader::VERUS_V2)
         {
-            return CConstVerusSolutionVector::Version(nSolution.nSolution()) >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
+            return SolutionVersion() >= CActivationHeight::ACTIVATE_PBAAS_HARDEN2;
         }
         return 0;
     }
@@ -681,24 +702,17 @@ public:
         READWRITE(nBits);
         READWRITE(nNonce);
 
-        if (CCompactSolutionVector::IsCompressionOn())
+        // a record always carries the whole solution; CBlockTreeDB::WriteBatchSync restores it for an entry holding the prefix
+        if (ser_action.ForRead())
         {
-            std::vector<unsigned char> tmpSolution;
-            if (ser_action.ForRead())
-            {
-                READWRITE(tmpSolution);
-                nSolution = tmpSolution;
-            }
-            else
-            {
-                tmpSolution = nSolution.nSolution();
-                READWRITE(tmpSolution);
-            }
+            std::vector<unsigned char> wholeSolution;
+            READWRITE(wholeSolution);
+            nSolution = wholeSolution;
         }
         else
         {
+            assert(nSolution.IsWhole());
             READWRITE(nSolution.vch);
-            nSolution._size = nSolution.vch.size();
         }
 
         // Only read/write nSproutValue if the client version used to create
@@ -727,7 +741,7 @@ public:
         block.nTime           = nTime;
         block.nBits           = nBits;
         block.nNonce          = nNonce;
-        block.nSolution       = nSolution.nSolution();
+        block.nSolution       = nSolution.FullSolution();
         return block.GetHash();
     }
 
@@ -743,11 +757,11 @@ public:
         block.nTime           = nTime;
         block.nBits           = nBits;
         block.nNonce          = nNonce;
-        block.nSolution       = nSolution.nSolution();
+        block.nSolution       = nSolution.FullSolution();
         CPBaaSPreHeader preBlock(block);
 
         str += strprintf("block.nVersion=%x\npprev=%p\nnHeight=%d\nhashBlock=%s\nblock.hashPrevBlock=%s\nblock.hashMerkleRoot=%s\nblock.nBits=%d\nblock.nNonce=%s\nblock.nSolution=%s\npreBlock.hashPrevMMRRoot=%s\npreBlock.hashBlockMMRRoot=%s\n",
-            this->nVersion, pprev, this->chainPower.nHeight, GetBlockHash().ToString(), hashPrev.ToString(), hashMerkleRoot.ToString(), nBits, nNonce.ToString(), HexBytes(nSolution.nSolution().data(), nSolution.size()), preBlock.hashPrevMMRRoot.ToString(), preBlock.hashBlockMMRRoot.ToString());
+            this->nVersion, pprev, this->chainPower.nHeight, GetBlockHash().ToString(), hashPrev.ToString(), hashMerkleRoot.ToString(), nBits, nNonce.ToString(), HexBytes(nSolution.FullSolution().data(), nSolution.size()), preBlock.hashPrevMMRRoot.ToString(), preBlock.hashBlockMMRRoot.ToString());
 
         return str;
     }

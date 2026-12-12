@@ -2425,6 +2425,27 @@ UniValue prunespentwallettransactions(const UniValue& params, bool fHelp)
           if ( out.nDepth > oldestTxDepth )
               oldestTxDepth = out.nDepth;
         }
+
+        // a transaction that holds an unspent shielded note is kept as well. a note with no nullifier recorded counts
+        // as unspent
+        for (auto &txidAndWtx : pwalletMain->mapWallet)
+        {
+            const CWalletTx &wtx = txidAndWtx.second;
+            bool hasUnspentNote = false;
+            for (auto &noteEntry : wtx.mapSproutNoteData)
+            {
+                hasUnspentNote = hasUnspentNote || !noteEntry.second.nullifier || !pwalletMain->IsSproutSpent(*noteEntry.second.nullifier);
+            }
+            for (auto &noteEntry : wtx.mapSaplingNoteData)
+            {
+                hasUnspentNote = hasUnspentNote || !noteEntry.second.nullifier || !pwalletMain->IsSaplingSpent(*noteEntry.second.nullifier);
+            }
+            if (hasUnspentNote && wtx.GetDepthInMainChain() > oldestTxDepth)
+            {
+                oldestTxDepth = wtx.GetDepthInMainChain();
+            }
+        }
+
         oldestTxDepth = oldestTxDepth + 1; // add extra block just for safety.
         // lock all the previouly locked coins.
         BOOST_FOREACH(COutPoint &outpt, vLockedUTXO) {
@@ -4870,7 +4891,7 @@ UniValue getwalletinfo(const UniValue& params, bool fHelp)
         {
             UniValue unlockedReserveBal(UniValue::VOBJ);
             CCurrencyValueMap unlockedResBal = pwalletMain->GetSharedReserveBalance(false);
-            if (reserveSharedBal != unlockedResBal)
+            if (resSharedBal != unlockedResBal)
             {
                 for (auto &oneBalance : unlockedResBal.valueMap)
                 {
@@ -5300,16 +5321,36 @@ UniValue fundrawtransaction(const UniValue& params, bool fHelp)
     CAmount identityFeeFactor = 0;
     bool isIdentity = false;
 
-    if (params.size() > 1)
+    // without a UTXO list, a transaction that has reserve currency outputs or shielded value is funded from the wallet
+    // by the code that serves the list. a transparent, native-only transaction keeps the wallet's own path below
+    bool useList = params.size() > 1;
+    bool fundFromWallet = !useList && (tx.vShieldedSpend.size() || tx.vShieldedOutput.size() || tx.vJoinSplit.size());
+    for (auto &oneOut : tx.vout)
     {
-        if (!params[1].isArray())
+        fundFromWallet = fundFromWallet || (!useList && oneOut.scriptPubKey.ReserveOutValue() > CCurrencyValueMap());
+    }
+
+    if (useList || fundFromWallet)
+    {
+        if (useList && !params[1].isArray())
         {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "If present, UTXO list must be a JSON array of UTXO references. Please see help.");
         }
 
         CTxDestination changeDest;
+        CReserveKey changeKey(pwalletMain);
 
-        if (params.size() < 3 ||
+        if (fundFromWallet)
+        {
+            // change goes to a new key of this wallet. the key is kept only if a change output is made
+            CPubKey changePubKey;
+            if (!changeKey.GetReservedKey(changePubKey))
+            {
+                throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, "Error: Keypool ran out, please call keypoolrefill first");
+            }
+            changeDest = changePubKey.GetID();
+        }
+        else if (params.size() < 3 ||
             (changeDest = DecodeDestination(uni_get_str(params[2]))).which() == COptCCParams::ADDRTYPE_INVALID ||
             (changeDest.which() != COptCCParams::ADDRTYPE_ID &&
              changeDest.which() != COptCCParams::ADDRTYPE_PK &&
@@ -5321,131 +5362,193 @@ UniValue fundrawtransaction(const UniValue& params, bool fHelp)
 
         std::map<CUTXORef, CCurrencyValueMap> utxos;
         std::vector<std::pair<CUTXORef, CCurrencyValueMap>> utxoVec;
-        LOCK(cs_main);
-        LOCK2(smartTransactionCS, mempool.cs);
-
-        CCoinsView dummy;
-        CCoinsViewCache view(&dummy);
-        int64_t interest;
-        CAmount nValueIn = 0;
-        CCoinsViewMemPool viewMemPool(pcoinsTip, mempool);
-
-        view.SetBackend(viewMemPool);
-
-        for (int i = 0; i < params[1].size(); i++)
+        LOCK2(cs_main, pwalletMain->cs_wallet);
         {
-            CUTXORef oneRef(params[1][i]);
-            if (!oneRef.IsValid())
+            LOCK2(smartTransactionCS, mempool.cs);
+
+            CCoinsView dummy;
+            CCoinsViewCache view(&dummy);
+            int64_t interest;
+            CAmount nValueIn = 0;
+            CCoinsViewMemPool viewMemPool(pcoinsTip, mempool);
+
+            view.SetBackend(viewMemPool);
+
+            std::set<COutPoint> existingInputs;
+            for (auto &oneIn : tx.vin)
             {
-                throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid UTXO in UTXO list. Please see help.");
+                existingInputs.insert(oneIn.prevout);
             }
-            const CCoins *coins = view.AccessCoins(oneRef.hash);
-            if (!coins ||
-                (coins->fCoinBase && coins->nHeight != 1 &&
-                 (((chainActive.Height() + 1) - coins->nHeight) < COINBASE_MATURITY)) ||
-                coins->vout.size() <= oneRef.n ||
-                !coins->vout[oneRef.n].scriptPubKey.size())
+
+            for (int i = 0; useList && i < params[1].size(); i++)
             {
-                throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid or spent UTXO in UTXO list. Please see help.");
+                CUTXORef oneRef(params[1][i]);
+                if (!oneRef.IsValid())
+                {
+                    throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid UTXO in UTXO list. Please see help.");
+                }
+                const CCoins *coins = view.AccessCoins(oneRef.hash);
+                if (!coins ||
+                    (coins->fCoinBase && coins->nHeight != 1 &&
+                    (((chainActive.Height() + 1) - coins->nHeight) < COINBASE_MATURITY)) ||
+                    coins->vout.size() <= oneRef.n ||
+                    !coins->vout[oneRef.n].scriptPubKey.size())
+                {
+                    throw JSONRPCError(RPC_INVALID_PARAMS, "Invalid or spent UTXO in UTXO list. Please see help.");
+                }
+                if (existingInputs.count(COutPoint(oneRef.hash, oneRef.n)) || mempool.mapNextTx.count(COutPoint(oneRef.hash, oneRef.n)))
+                {
+                    // already an input of this transaction, or spent by a transaction in the mempool
+                    continue;
+                }
+                if (!(coins->vout[oneRef.n].nValue > 0 || (coins->vout[oneRef.n].scriptPubKey.ReserveOutValue() > CCurrencyValueMap())))
+                {
+                    // nothing to spend, skip this one
+                    continue;
+                }
+                utxos[oneRef] = coins->vout[oneRef.n].scriptPubKey.ReserveOutValue();
+                if (coins->vout[oneRef.n].nValue)
+                {
+                    utxos[oneRef].valueMap[ASSETCHAINS_CHAINID] = coins->vout[oneRef.n].nValue;
+                }
             }
-            if (!(coins->vout[oneRef.n].nValue > 0 || (coins->vout[oneRef.n].scriptPubKey.ReserveOutValue() > CCurrencyValueMap())))
+
+            if (fundFromWallet)
             {
-                // nothing to spend, skip this one
-                continue;
+                // every trusted output this wallet can spend is a candidate, except one already used
+                std::vector<COutput> vCoins;
+                pwalletMain->AvailableReserveCoins(vCoins, true, nullptr, true, true, nullptr, nullptr, false);
+                for (auto &oneCoin : vCoins)
+                {
+                    COutPoint oneOutPoint(oneCoin.tx->GetHash(), oneCoin.i);
+                    if (!oneCoin.fSpendable || existingInputs.count(oneOutPoint) || mempool.mapNextTx.count(oneOutPoint))
+                    {
+                        continue;
+                    }
+                    const CTxOut &oneOut = oneCoin.tx->vout[oneCoin.i];
+                    CUTXORef oneRef(oneOutPoint);
+                    utxos[oneRef] = oneOut.scriptPubKey.ReserveOutValue();
+                    if (oneOut.nValue)
+                    {
+                        utxos[oneRef].valueMap[ASSETCHAINS_CHAINID] = oneOut.nValue;
+                    }
+                }
             }
-            utxos[oneRef] = coins->vout[oneRef.n].scriptPubKey.ReserveOutValue();
-            if (coins->vout[oneRef.n].nValue)
+
+            for (auto &oneUTXO : utxos)
             {
-                utxos[oneRef].valueMap[ASSETCHAINS_CHAINID] = coins->vout[oneRef.n].nValue;
+                utxoVec.push_back(oneUTXO);
             }
-        }
-        for (auto &oneUTXO : utxos)
-        {
-            utxoVec.push_back(oneUTXO);
-        }
 
-        CReserveTransactionDescriptor rtxd(tx, view, chainActive.Height() + 1);
-        std::map<CUTXORef, CCurrencyValueMap> mapCoinsRet;
-        CCurrencyValueMap fundWithAmount, valueRet;
-        CAmount nativeRet, nativeTarget;
+            // throws when a reserve output or a reserve total is out of range
+            CTransaction(tx).GetReserveValueOut();
 
-        if (rtxd.ReserveFees().HasNegative())
-        {
-            fundWithAmount = fundWithAmount.SubtractToZero(rtxd.ReserveFees());
-        }
-        if (rtxd.NativeFees() < 0)
-        {
-            fundWithAmount.valueMap[ASSETCHAINS_CHAINID] -= rtxd.NativeFees();
-        }
-
-        if (params.size() > 3)
-        {
-            nFee = AmountFromValue(params[3]);
-        }
-        else
-        {
-            vector<SendManyRecipient> tOutputs;
-            std::vector<SendManyRecipient> zOutputs;
-
-            // Turn the txout set into a CRecipient vector
-            BOOST_FOREACH(const CTxOut& txOut, tx.vout)
+            if (!view.HaveInputs(tx))
             {
-                SendManyRecipient recipient = {"", txOut.nValue, "", txOut.scriptPubKey};
-                tOutputs.push_back(recipient);
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Transaction has an input that is spent or unknown to this node");
             }
-            identityFeeFactor = GetIdentityFeeFactor(tx, rtxd, isIdentity);
-            nFee = GetMinRelayFeeForOutputs(tOutputs, zOutputs, identityFeeFactor, isIdentity);
-        }
 
-        if (nFee)
-        {
-            fundWithAmount.valueMap[ASSETCHAINS_CHAINID] += nFee;
-        }
+            CReserveTransactionDescriptor rtxd(tx, view, chainActive.Height() + 1);
 
-        CValidationState state;
-        if (!CWallet::SelectReserveUTXOs(fundWithAmount, utxoVec, mapCoinsRet, valueRet, nativeRet, state))
-        {
-            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, state.GetRejectReason());
-        }
-
-        // fund the transaction and make change outputs
-        nativeTarget = fundWithAmount.valueMap[ASSETCHAINS_CHAINID];
-        fundWithAmount.valueMap.erase(ASSETCHAINS_CHAINID);
-
-        CCurrencyValueMap reserveChange = (valueRet - fundWithAmount).CanonicalMap();
-        reserveChange.valueMap.erase(ASSETCHAINS_CHAINID);
-
-        CAmount nativeChange = nativeRet - nativeTarget;
-        if (reserveChange.HasNegative() || nativeChange < 0)
-        {
-            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Unable to fund transaction with UTXOs provided");
-        }
-
-        if (reserveChange.valueMap.size() &&
-            changeDest.which() == COptCCParams::ADDRTYPE_SH)
-        {
-            throw JSONRPCError(RPC_INVALID_PARAMS, "Pay to script hash address may not be used when non-native change is present");
-        }
-
-        for (auto &oneOut : mapCoinsRet)
-        {
-            tx.vin.push_back(CTxIn(oneOut.first));
-        }
-
-        if (nativeChange || reserveChange.valueMap.size())
-        {
-            nChangePos = tx.vout.size() ? tx.vout.size() - 1 : 0;
-            // separate native change from reserve
-            if (nativeChange && !reserveChange.valueMap.size())
+            if (rtxd.IsReject())
             {
-                tx.vout.insert(tx.vout.begin() + nChangePos, CTxOut(nativeChange, GetScriptForDestination(changeDest)));
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Transaction has an invalid output");
             }
-            else if (reserveChange.valueMap.size())
+
+            std::map<CUTXORef, CCurrencyValueMap> mapCoinsRet;
+            CCurrencyValueMap fundWithAmount, valueRet;
+            CAmount nativeRet;
+
+            if (rtxd.ReserveFees().HasNegative())
             {
-                CTokenOutput to(reserveChange);
-                tx.vout.insert(tx.vout.begin() + nChangePos,
-                               CTxOut(nativeChange,
-                                      MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, std::vector<CTxDestination>({changeDest}), 1, &to))));
+                fundWithAmount = fundWithAmount.SubtractToZero(rtxd.ReserveFees());
+            }
+
+            if (params.size() > 3)
+            {
+                nFee = AmountFromValue(params[3]);
+            }
+            else
+            {
+                vector<SendManyRecipient> tOutputs;
+                std::vector<SendManyRecipient> zOutputs;
+
+                // Turn the txout set into a CRecipient vector
+                BOOST_FOREACH(const CTxOut& txOut, tx.vout)
+                {
+                    SendManyRecipient recipient = {"", txOut.nValue, "", txOut.scriptPubKey};
+                    tOutputs.push_back(recipient);
+                }
+                identityFeeFactor = GetIdentityFeeFactor(tx, rtxd, isIdentity);
+                nFee = GetMinRelayFeeForOutputs(tOutputs, zOutputs, identityFeeFactor, isIdentity);
+            }
+
+            // a surplus on the transaction's own inputs pays the fee first and the rest is change; only a shortfall is funded
+            CAmount nativeNet = rtxd.NativeFees() - nFee;
+            if (nativeNet < 0)
+            {
+                fundWithAmount.valueMap[ASSETCHAINS_CHAINID] = -nativeNet;
+            }
+
+            CValidationState state;
+            if (!CWallet::SelectReserveUTXOs(fundWithAmount, utxoVec, mapCoinsRet, valueRet, nativeRet, state))
+            {
+                throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, state.GetRejectReason());
+            }
+
+            // fund the transaction and make change outputs
+            fundWithAmount.valueMap.erase(ASSETCHAINS_CHAINID);
+
+            CCurrencyValueMap reserveChange = (valueRet + rtxd.ReserveFees()).CanonicalMap();
+            reserveChange.valueMap.erase(ASSETCHAINS_CHAINID);
+
+            CAmount nativeChange = nativeRet + nativeNet;
+            if (reserveChange.HasNegative() || nativeChange < 0)
+            {
+                throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Unable to fund transaction with UTXOs provided");
+            }
+
+            if (reserveChange.valueMap.size() &&
+                changeDest.which() == COptCCParams::ADDRTYPE_SH)
+            {
+                throw JSONRPCError(RPC_INVALID_PARAMS, "Pay to script hash address may not be used when non-native change is present");
+            }
+
+            for (auto &oneOut : mapCoinsRet)
+            {
+                tx.vin.push_back(CTxIn(oneOut.first));
+            }
+
+            if (nativeChange || reserveChange.valueMap.size())
+            {
+                if (fundFromWallet)
+                {
+                    changeKey.KeepKey();
+                }
+
+                nChangePos = tx.vout.size() ? tx.vout.size() - 1 : 0;
+                // separate native change from reserve
+                if (nativeChange && !reserveChange.valueMap.size())
+                {
+                    CTxOut changeOut(nativeChange, GetScriptForDestination(changeDest));
+                    if (!changeOut.scriptPubKey.IsPayToCryptoCondition() && changeOut.IsDust(::minRelayTxFee))
+                    {
+                        // change too small to relay goes to the fee and no output is made, as CreateTransaction does
+                        nFee += nativeChange;
+                        nChangePos = -1;
+                    }
+                    else
+                    {
+                        tx.vout.insert(tx.vout.begin() + nChangePos, changeOut);
+                    }
+                }
+                else if (reserveChange.valueMap.size())
+                {
+                    CTokenOutput to(reserveChange);
+                    tx.vout.insert(tx.vout.begin() + nChangePos,
+                                CTxOut(nativeChange,
+                                        MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, std::vector<CTxDestination>({changeDest}), 1, &to))));
+                }
             }
         }
     }
@@ -5455,6 +5558,11 @@ UniValue fundrawtransaction(const UniValue& params, bool fHelp)
         identityFeeFactor = GetIdentityFeeFactor(tx, rtxd, isIdentity);
         if(!pwalletMain->FundTransaction(tx, nFee, nChangePos, strFailReason, identityFeeFactor, isIdentity))
             throw JSONRPCError(RPC_INTERNAL_ERROR, strFailReason);
+    }
+
+    if (::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION) >= MAX_TX_SIZE_AFTER_SAPLING)
+    {
+        throw JSONRPCError(RPC_INVALID_PARAMS, "Funded transaction is too large");
     }
 
     UniValue result(UniValue::VOBJ);
@@ -7111,6 +7219,9 @@ UniValue z_sendmany(const UniValue& params, bool fHelp)
         if (!boost::apply_visitor(HaveSpendingKeyForPaymentAddress(pwalletMain), res)) {
              throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "From address does not belong to this node, zaddr spending key not found.");
         }
+
+        // the operation takes the spending key when it is created, which needs the wallet unlocked
+        EnsureWalletIsUnlocked();
 
         // Remember whether this is a Sprout or Sapling address
         fromSapling = boost::get<libzcash::SaplingPaymentAddress>(&res) != nullptr;

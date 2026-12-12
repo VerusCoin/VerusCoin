@@ -799,7 +799,7 @@ UniValue createrawtransaction(const UniValue& params, bool fHelp)
                     decodedSendVal.pushKV(EncodeDestination(CIdentityID(destCurrency)), values[j]);
                 }
 
-                CCurrencyValueMap outputValue = CCurrencyValueMap(sendVal).CanonicalMap();
+                CCurrencyValueMap outputValue = CCurrencyValueMap(decodedSendVal).CanonicalMap();
                 if (!(outputValue.IsValid() && outputValue.valueMap.size()))
                 {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid output for address: ") + name_);

@@ -1,5 +1,5 @@
 
-VerusCoin Command Line Tools v1.3.0
+VerusCoin Command Line Tools v1.3.0-1
 
 Contents:
 verusd.exe - VerusCoin daemon

@@ -2473,7 +2473,7 @@ public:
     CIDPrecheckData() : importOutputsStart(-1), numImportOutputs(-1) {}
 };
 
-static LRUCache<std::tuple<uint256, uint32_t, uint256>, CIDPrecheckData> cachedIDPrecheckData(64);
+static LRUCache<std::tuple<uint256, uint32_t, uint256>, std::shared_ptr<const CIDPrecheckData>> cachedIDPrecheckData(64);
 
 bool VerifyIdentityOutput(const CTransaction &tx, int32_t outNum, const CIdentity &identity, const COptCCParams &p, bool isPBaaS, bool advancedIdentity, CValidationState &state)
 {
@@ -2729,7 +2729,8 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
 
     CBlockIndex *pKeyIndex = chainActive.ChainIndexAtOrBefore(height - 1);
     std::tuple<uint256, uint32_t, uint256> cacheKey(pKeyIndex ? pKeyIndex->GetBlockHash() : uint256(), height, tx.GetHash());
-    if (height <= 1 || !cachedIDPrecheckData.Get(cacheKey, precheckData))
+    std::shared_ptr<const CIDPrecheckData> pCachedData;
+    if (height <= 1 || !cachedIDPrecheckData.Get(cacheKey, pCachedData) || !pCachedData)
     {
         uint160 lastIdentityID;
         precheckData.idOutputNums.resize(tx.vout.size());
@@ -2978,6 +2979,7 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                 unauthorizedIDs.insert(oneID.first);
             }
         }
+        bool inputUnresolved = false;
         if (unauthorizedIDs.size())
         {
             // if we made it to here without an early, authorized flag, we must determine that we are spending a matching identity, and if so, all is fine so far
@@ -3008,21 +3010,35 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                         }
                     }
                 }
+                else if (!input.prevout.hash.IsNull())
+                {
+                    inputUnresolved = true;
+                }
             }
         }
 
+        // an identity left unauthorized while an input could not be resolved is refused here and no entry is made: the
+        // input may be a transaction that has not arrived yet, and the next block's connection uses the same key
+        if (height > 1 && unauthorizedIDs.size() && inputUnresolved)
+        {
+            return state.Error("Invalid primary identity - does not include identity reservation or spend matching identity");
+        }
+
+        pCachedData = std::make_shared<const CIDPrecheckData>(std::move(precheckData));
         if (height > 1)
         {
-            cachedIDPrecheckData.Put(cacheKey, precheckData);
+            cachedIDPrecheckData.Put(cacheKey, pCachedData);
         }
     }
 
-    if (precheckData.idOutputNums[outNum].IsNull() ||
-        !precheckData.idOutputFlagsIdentity.count(precheckData.idOutputNums[outNum]))
+    auto checkIt = pCachedData->idOutputNums[outNum].IsNull() ?
+                        pCachedData->idOutputFlagsIdentity.end() :
+                        pCachedData->idOutputFlagsIdentity.find(pCachedData->idOutputNums[outNum]);
+    if (checkIt == pCachedData->idOutputFlagsIdentity.end())
     {
         return state.Error("Invalid cached precheck data for identity output, transaction: " + tx.GetHash().GetHex());
     }
-    else if (std::get<1>(precheckData.idOutputFlagsIdentity[precheckData.idOutputNums[outNum]]) & CIDPrecheckData::FLAGS_AUTHORIZED)
+    else if (std::get<1>(checkIt->second) & CIDPrecheckData::FLAGS_AUTHORIZED)
     {
         return true;
     }
@@ -3091,7 +3107,7 @@ CIdentity GetOldIdentity(const CTransaction &spendingTx, uint32_t nIn, CTransact
     CTransaction _sourceTx;
     CTransaction &sourceTx(pSourceTx ? *pSourceTx : _sourceTx);
 
-    // if not fulfilled, ensure that no part of the primary identity is modified
+    // read the transaction and output that input nIn of spendingTx spends
     CIdentity oldIdentity;
     uint256 blkHash;
     if (myGetTransaction(spendingTx.vin[nIn].prevout.hash, sourceTx, blkHash))

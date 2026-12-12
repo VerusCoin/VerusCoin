@@ -456,14 +456,16 @@ CAmount CCurrencyState::PriceInReserve(int32_t reserveIndex, bool roundUp) const
     static arith_uint256 BigSatoshi(SATOSHIDEN);
     static arith_uint256 BigSatoshiSquared = BigSatoshi * BigSatoshi;
 
+    // a price that does not fit a signed 64 bit amount is returned as INT64_MAX, which is above every accepted price
+    static arith_uint256 bigMaxPrice((uint64_t)INT64_MAX);
     if (roundUp)
     {
         arith_uint256 denominator = Supply * Ratio;
         arith_uint256 numerator = Reserve * BigSatoshiSquared;
         arith_uint256 bigAnswer = numerator / denominator;
         int64_t remainder = (numerator - (bigAnswer * denominator)).GetLow64();
-        CAmount answer = bigAnswer.GetLow64();
-        if (remainder && (answer + 1) > 0)
+        CAmount answer = bigAnswer > bigMaxPrice ? INT64_MAX : (CAmount)bigAnswer.GetLow64();
+        if (remainder && answer < INT64_MAX)
         {
             answer++;
         }
@@ -471,7 +473,8 @@ CAmount CCurrencyState::PriceInReserve(int32_t reserveIndex, bool roundUp) const
     }
     else
     {
-        return ((Reserve * BigSatoshiSquared) / (Supply * Ratio)).GetLow64();
+        arith_uint256 bigAnswer = (Reserve * BigSatoshiSquared) / (Supply * Ratio);
+        return bigAnswer > bigMaxPrice ? INT64_MAX : (CAmount)bigAnswer.GetLow64();
     }
 }
 
@@ -977,12 +980,8 @@ UniValue CTransferDestination::ToUniValue() const
     switch (TypeNoFlags())
     {
         case CTransferDestination::DEST_PK:
-        {
-            CPubKey pk;
-            pk.Set(destination.begin(), destination.end());
-            destVal.push_back(Pair("address", HexStr(pk)));
+            destVal.push_back(Pair("address", dSize ? HexBytes(&destination[0], dSize) : ""));
             break;
-        }
 
         case CTransferDestination::DEST_PKH:
             destVal.push_back(Pair("address", dSize != 20 ? ("invaliddest:" + (dSize ? HexBytes(&destination[0], dSize) : "")) : EncodeDestination(CKeyID(uint160(destination)))));

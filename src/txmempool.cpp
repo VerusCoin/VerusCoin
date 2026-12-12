@@ -573,10 +573,12 @@ void CTxMemPool::removeForReorg(const CCoinsViewCache *pcoins, unsigned int nMem
             }
         }
     }
+    std::list<CTransaction> removed;
     BOOST_FOREACH(const CTransaction& tx, transactionsToRemove) {
-        list<CTransaction> removed;
         remove(tx, removed, true);
     }
+    // the wallet hears of these on the notifier's next pass, as it does for evictions
+    recentlyRemovedTx.insert(recentlyRemovedTx.end(), removed.begin(), removed.end());
 }
 
 
@@ -614,10 +616,12 @@ void CTxMemPool::removeWithAnchor(const uint256 &invalidRoot, ShieldedType type)
         }
     }
 
+    std::list<CTransaction> removed;
     BOOST_FOREACH(const CTransaction& tx, transactionsToRemove) {
-        list<CTransaction> removed;
         remove(tx, removed, true);
     }
+    // the wallet hears of these on the notifier's next pass, as it does for evictions
+    recentlyRemovedTx.insert(recentlyRemovedTx.end(), removed.begin(), removed.end());
 }
 
 bool CTxMemPool::checkNameConflicts(const CTransaction &tx, std::list<CTransaction> &conflicting, uint32_t height)
@@ -899,21 +903,29 @@ void CTxMemPool::removeWithoutBranchId(uint32_t nMemPoolBranchId)
         }
     }
 
-    for (const CTransaction& tx : transactionsToRemove) {
-        std::list<CTransaction> removed;
+    std::list<CTransaction> removed;
+    BOOST_FOREACH(const CTransaction& tx, transactionsToRemove) {
         remove(tx, removed, true);
     }
+    // the wallet hears of these on the notifier's next pass, as it does for evictions
+    recentlyRemovedTx.insert(recentlyRemovedTx.end(), removed.begin(), removed.end());
 }
 
 void CTxMemPool::clear()
 {
     LOCK(cs);
+    // every transaction leaving the pool is dropped by the fee estimator and reported to the wallet on the
+    // notifier's next pass, as an eviction is
+    for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++)
+    {
+        minerPolicyEstimator->removeTx(it->GetTx().GetHash());
+        recentlyRemovedTx.push_back(it->GetTx());
+    }
     mapTx.clear();
     mapNextTx.clear();
     mapReserveTransactions.clear();
     mapDeltas.clear();
     mapRecentlyAddedTx.clear();
-    recentlyRemovedTx.clear();
     mapAddress.clear();
     mapAddressInserted.clear();
     mapSpent.clear();

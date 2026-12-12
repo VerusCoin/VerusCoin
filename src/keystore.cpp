@@ -462,6 +462,7 @@ void CBasicKeyStore::ClearCurrencyTrust()
 
 bool CBasicKeyStore::RemoveCurrencyTrust(const uint160 &currencyID)
 {
+    LOCK(cs_KeyStore);
     return (bool)mapCurrencyTrust.erase(currencyID);
 }
 
@@ -502,11 +503,13 @@ bool CBasicKeyStore::SetCurrencyTrustMode(int trustMode)
 
 int CBasicKeyStore::GetCurrencyTrustMode() const
 {
+    LOCK(cs_KeyStore);
     return currencyTrustMode;
 }
 
 CCurrencyValueMap CBasicKeyStore::RemoveBlockedCurrencies(const CCurrencyValueMap inputMap) const
 {
+    LOCK(cs_KeyStore);
     CCurrencyValueMap retVal = inputMap;
     if (currencyTrustMode != CRating::TRUSTMODE_NORESTRICTION)
     {
@@ -594,6 +597,7 @@ bool CBasicKeyStore::SetIdentityTrustMode(int trustMode)
 
 int CBasicKeyStore::GetIdentityTrustMode() const
 {
+    LOCK(cs_KeyStore);
     return identityTrustMode;
 }
 

@@ -971,12 +971,6 @@ public:
                                      int32_t *priorOutNum=nullptr,
                                      uint256 *ppriorTxBlockHash=nullptr) const;
 
-    CCrossChainImport GetPriorImportFromSystem(const CTransaction &tx,
-                                               CValidationState &state,
-                                               CTransaction *priorTx=nullptr,
-                                               int32_t *priorOutNum=nullptr,
-                                               uint256 *ppriorTxBlockHash=nullptr) const;
-
     CCurrencyValueMap GetBestPriorConversions(const CTransaction &tx,
                                               int32_t outNum,
                                               const uint160 &converterCurrencyID,

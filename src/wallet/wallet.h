@@ -888,6 +888,8 @@ public:
      */
     int64_t nWitnessCacheSize;
     bool needsRescan = false;
+    bool fScanInterrupted = false;      // shutdown stopped a scan: the saved position is the last block it reached and stays there
+    bool fRescanFailed = false;         // a run-time rescan could not read a block: not tried again in this run
     bool fSaplingMigrationEnabled = false;
 
     void ClearNoteWitnessCache();

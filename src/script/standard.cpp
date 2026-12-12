@@ -658,7 +658,7 @@ bool ExtractDestinations(const CScript& scriptPubKey,
                     }
                 }
                 nRequiredRet = p.m;
-                if (canSpendCount >= p.m && pCanSpend)
+                if (canSpendCount >= std::max((int)p.m, 1) && pCanSpend)
                 {
                     *pCanSpend = true;
                 }
@@ -764,7 +764,7 @@ bool ExtractDestinations(const CScript& scriptPubKey,
                                 }
                             }
                         }
-                        if (canSpendOneCount >= oneP.m)
+                        if (canSpendOneCount >= std::max((int)oneP.m, 1))
                         {
                             canSpendCount++;
                         }
@@ -779,7 +779,7 @@ bool ExtractDestinations(const CScript& scriptPubKey,
 
                 // if this is a compound cc, the master m of n is the top level as an m of n of the sub-conditions
                 nRequiredRet = numConditionsNeeded;
-                if (canSpendCount >= numConditionsNeeded && pCanSpend)
+                if (canSpendCount >= std::max(numConditionsNeeded, 1) && pCanSpend)
                 {
                     *pCanSpend = true;
                 }

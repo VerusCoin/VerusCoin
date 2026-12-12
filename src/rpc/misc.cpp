@@ -2820,6 +2820,16 @@ UniValue generateadjustmentreport(const UniValue& params, bool fHelp)
         {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. adjustingdestinations must specify each chain's special adjusting address.");
         }
+        // on a run that builds transactions, a chain with a configured adjuster takes that identity and no other: the
+        // local entry is paid the bridge amounts other chains disgorge as well as funding this chain's transactions,
+        // and consensus tests only who signs. the currency-only report uses placeholders and is not held to it
+        if (!currencyReportOnly &&
+            bridgeAdjustingAddresses.count(curID) &&
+            !(dest.which() == COptCCParams::ADDRTYPE_ID &&
+            GetDestinationID(dest) == GetDestinationID(TransferDestinationToDestination(bridgeAdjustingAddresses[curID]))))
+        {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter. adjustingaddresses entry for " + oneKey + " is not that chain's configured adjusting identity.");
+        }
         adjustingDestinations[curID] = dest;
     }
 
@@ -2943,7 +2953,7 @@ UniValue getspentinfo(const UniValue& params, bool fHelp)
             "\nArguments:\n"
             "{\n"
             "  \"txid\" (string) The hex string of the txid\n"
-            "  \"index\" (number) The start block height\n"
+            "  \"index\" (number) The zero-based output index in that transaction\n"
             "}\n"
             "\nResult:\n"
             "{\n"

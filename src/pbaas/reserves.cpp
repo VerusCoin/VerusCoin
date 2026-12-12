@@ -19,7 +19,7 @@
 #include <random>
 
 LRUCache<CUTXORef, std::tuple<int, CCrossChainExport, CPBaaSNotarization, std::vector<CReserveTransfer>, CCurrencyDefinition::EProofProtocol>>
-    CCrossChainExport::exportInfoCache(200, 0.1F, false);
+    CCrossChainExport::exportInfoCache(2000, 0.1F, false);
 
 // calculate fees required in one currency to pay in another
 CAmount CReserveTransfer::CalculateTransferFee(const CTransferDestination &destination, uint32_t flags)
@@ -225,6 +225,24 @@ bool CCrossChainExport::GetExportInfo(const CTransaction &exportTx,
                         if (haveOut)
                         {
                             rtOut = rtTx.vout[exportTx.vin[i].prevout.n];
+
+                            // an export's other inputs usually spend the same transaction, in any order, so each of its
+                            // transfers goes in the cache now and the transaction is read once
+                            for (int j = 0; j < rtTx.vout.size(); j++)
+                            {
+                                COptCCParams otherP;
+                                CReserveTransfer otherRT;
+                                if (j != exportTx.vin[i].prevout.n &&
+                                    rtTx.vout[j].scriptPubKey.IsPayToCryptoCondition(otherP) &&
+                                    otherP.IsValid() &&
+                                    otherP.evalCode == EVAL_RESERVE_TRANSFER &&
+                                    otherP.vData.size() &&
+                                    (otherRT = CReserveTransfer(otherP.vData[0])).IsValid())
+                                {
+                                    reserveTransferCache.Put({exportTx.vin[i].prevout.hash, (uint32_t)j},
+                                                             {hashBlk, CInputDescriptor(rtTx.vout[j].scriptPubKey, rtTx.vout[j].nValue, CTxIn(exportTx.vin[i].prevout.hash, (uint32_t)j)), otherRT});
+                                }
+                            }
                         }
                     }
                     if (!(haveOut &&
@@ -1091,6 +1109,8 @@ CCurrencyValueMap CCoinbaseCurrencyState::TargetConversionPricesReverse(const ui
     return retVal;
 }
 
+static LRUCache<uint256, std::vector<std::pair<CUTXORef, CReserveTransfer>>> arbitrageTransferCache(200, 0.1F, false);
+
 // returns the arbitrage transfer for a given import
 std::vector<CReserveTransfer> CCrossChainImport::GetArbitrageTransfers(const CTransaction &tx,
                                                                        CValidationState &state,
@@ -1103,6 +1123,23 @@ std::vector<CReserveTransfer> CCrossChainImport::GetArbitrageTransfers(const CTr
 
     if (!IsDefinitionImport() && ConnectedChains.AutoArbitrageEnabled(nHeight))
     {
+        // a caller that asks for the source transactions or their blocks is answered by reading them
+        bool useCache = !pArbTxes && !pArbTxBlockHashes;
+        std::vector<std::pair<CUTXORef, CReserveTransfer>> found;
+        if (useCache && arbitrageTransferCache.Get(tx.GetHash(), found))
+        {
+            for (auto &oneFound : found)
+            {
+                retVal.push_back(oneFound.second);
+                if (pArbOuts)
+                {
+                    pArbOuts->push_back(oneFound.first);
+                }
+            }
+            return retVal;
+        }
+        bool allRead = true;
+
         // get the prior import
         CReserveTransfer rt;
         CCrossChainImport cci;
@@ -1113,7 +1150,14 @@ std::vector<CReserveTransfer> CCrossChainImport::GetArbitrageTransfers(const CTr
             COptCCParams p;
             CTransaction arbTx;
             uint256 arbTxBlockHash;
-            if (myGetTransaction(oneIn.prevout.hash, arbTx, arbTxBlockHash))
+            if (!myGetTransaction(oneIn.prevout.hash, arbTx, arbTxBlockHash))
+            {
+                // an answer that missed a parent is not kept. a parent of a transaction being validated is in the mempool
+                // or the transaction index, so this is a fault of this node's storage and it is logged as one
+                allRead = false;
+                LogPrint("crosschain", "%s: cannot read the transaction spent by input %d of %s\n", __func__, i, tx.GetHash().GetHex().c_str());
+            }
+            else
             {
                 if (arbTx.vout.size() > oneIn.prevout.n &&
                     arbTx.vout[oneIn.prevout.n].scriptPubKey.IsPayToCryptoCondition(p) &&
@@ -1125,6 +1169,7 @@ std::vector<CReserveTransfer> CCrossChainImport::GetArbitrageTransfers(const CTr
                     rt.IsArbitrageOnly())
                 {
                     retVal.push_back(rt);
+                    found.push_back(std::make_pair(CUTXORef(oneIn.prevout.hash, oneIn.prevout.n), rt));
                     if (pArbTxes)
                     {
                         pArbTxes->push_back(arbTx);
@@ -1155,6 +1200,10 @@ std::vector<CReserveTransfer> CCrossChainImport::GetArbitrageTransfers(const CTr
                     break;
                 }
             }
+        }
+        if (useCache && allRead)
+        {
+            arbitrageTransferCache.Put(tx.GetHash(), found);
         }
     }
     return retVal;
@@ -1206,118 +1255,6 @@ CCrossChainImport CCrossChainImport::GetPriorImport(const CTransaction &tx,
             }
         }
     }
-    return cci;
-}
-
-// returns the prior import to the same currency from the same system as a given import.
-// this enables export order checking to ensure that all exports from any system are imported in order.
-CCrossChainImport CCrossChainImport::GetPriorImportFromSystem(const CTransaction &tx,
-                                                              CValidationState &state,
-                                                              CTransaction *ppriorTx,
-                                                              int32_t *ppriorOutNum,
-                                                              uint256 *ppriorTxBlockHash) const
-{
-    // get the prior import
-    CCrossChainImport cci;
-
-    // need to know when we can stop relying on last input and resort to index
-    uint32_t nHeight = chainActive.Height();
-
-    CCurrencyDefinition importCurrencyDef = ConnectedChains.GetCachedCurrency(importCurrencyID);
-    if (!importCurrencyDef.IsValid() ||
-        IsDefinitionImport() ||
-        tx.IsCoinBase() ||
-        IsSourceSystemImport() ||
-        (IsInitialLaunchImport() && cci.sourceSystemID != ASSETCHAINS_CHAINID))
-    {
-        return cci;
-    }
-
-    CTransaction _priorTx;
-    const CTransaction *pCurTx = &tx;
-    int32_t _priorOutNum;
-    uint256 _priorTxBlockHash;
-    CTransaction &priorTx = ppriorTx ? *ppriorTx : _priorTx;
-    CTransaction interimPriorTx;
-    int32_t &priorOutNum = ppriorOutNum ? *ppriorOutNum : _priorOutNum;
-    uint256 &priorTxBlockHash = ppriorTxBlockHash ? *ppriorTxBlockHash : _priorTxBlockHash;
-
-    // if this import is from a system outside of this one, walk back through imports from that system to see
-    // if they have the same destination currency, until we are looking below the current height.
-    // after we are looking below the current height, query the index for an import from that system to this currency.
-    do
-    {
-        CCrossChainImport primaryCCI;
-
-        CTransaction tmpPriorTx;
-
-        for (int i = 0; i < pCurTx->vin.size(); i++)
-        {
-            auto oneIn = pCurTx->vin[i];
-
-            primaryCCI = CCrossChainImport();
-            cci = CCrossChainImport();
-
-            COptCCParams p;
-            if (tmpPriorTx.GetHash() == oneIn.prevout.hash || myGetTransaction(oneIn.prevout.hash, tmpPriorTx, priorTxBlockHash))
-            {
-                if (tmpPriorTx.vout.size() > oneIn.prevout.n &&
-                    tmpPriorTx.vout[oneIn.prevout.n].scriptPubKey.IsPayToCryptoCondition(p) &&
-                    p.IsValid() &&
-                    p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
-                    p.vData.size() &&
-                    (cci = CCrossChainImport(p.vData[0])).IsValid())
-                {
-                    // if last one didn't match, but source system does, follow it
-                    if (cci.IsSourceSystemImport() &&
-                        oneIn.prevout.n > 0 &&
-                        tmpPriorTx.vout[oneIn.prevout.n - 1].scriptPubKey.IsPayToCryptoCondition(p) &&
-                        p.IsValid() &&
-                        p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
-                        p.vData.size() &&
-                        (primaryCCI = CCrossChainImport(p.vData[0])).IsValid() &&
-                        primaryCCI.sourceSystemID == sourceSystemID && primaryCCI.importCurrencyID == importCurrencyID)
-                    {
-                        priorTx = tmpPriorTx;
-                        priorOutNum = oneIn.prevout.n;
-                        return primaryCCI;
-                    }
-                    else if (!cci.IsSourceSystemImport() &&
-                              cci.sourceSystemID == sourceSystemID &&
-                              cci.importCurrencyID == importCurrencyID)
-                    {
-                        priorTx = tmpPriorTx;
-                        priorOutNum = oneIn.prevout.n;
-                        return cci;
-                    }
-                    else if (cci.IsSourceSystemImport() ||
-                             cci.IsSameChain())
-                    {
-                        // didn't match, so go one back
-                        break;
-                    }
-                }
-            }
-            else
-            {
-                if (LogAcceptCategory("notarization"))
-                {
-                    LogPrintf("%s: Failed to read transaction for input #%d: %s\n", __func__, i, oneIn.prevout.ToString().c_str());
-                }
-            }
-        }
-        if (cci.IsValid() &&
-            !cci.IsInitialLaunchImport() &&
-            !cci.IsDefinitionImport())
-        {
-            interimPriorTx = tmpPriorTx;
-            pCurTx = &interimPriorTx;
-        }
-        else
-        {
-            cci = CCrossChainImport();
-        }
-    } while(cci.IsValid());
     return cci;
 }
 
@@ -3360,7 +3297,10 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                         importCurrencyDef = ConnectedChains.GetCachedCurrency(cci.importCurrencyID);
                         sourceSystemDef = ConnectedChains.GetCachedCurrency(cci.sourceSystemID);
 
-                        if (!sourceSystemDef.IsValid() || !importCurrencyDef.IsValid())
+                        // the import simulation indexes the notarization's currency state by the positions of the
+                        // definition's currencies, so the state must hold the same number of them
+                        if (!sourceSystemDef.IsValid() || !importCurrencyDef.IsValid() ||
+                            importNotarization.currencyState.currencies.size() != importCurrencyDef.currencies.size())
                         {
                             flags &= ~IS_VALID;
                             flags |= IS_REJECT;
@@ -3722,6 +3662,11 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                         // rejection or pending with evidence outputs, or declared evidence inputs that are really
                         // evidence or finalization outputs. A bare rejection (a stale notarization is rejected with
                         // no evidence) or a declared input that is neither costs nothing to make and earns nothing
+
+                        // a finalization that is still pending earns the exemption through a declared input only when that
+                        // input is in a block: every mined notarization carries a pending finalization anyone may spend into
+                        // another, so one that spends an output still in the mempool is ordinary, paying traffic
+                        bool pendingOnly = !of.IsConfirmed() && !of.IsRejected();
                         bool hasEvidenceInputs = false;
                         for (auto oneIn : of.evidenceInputs)
                         {
@@ -3729,6 +3674,7 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                             COptCCParams inP;
                             if (inCoins &&
                                 inCoins->IsAvailable(tx.vin[oneIn].prevout.n) &&
+                                (!pendingOnly || (unsigned int)inCoins->nHeight != MEMPOOL_HEIGHT) &&
                                 inCoins->vout[tx.vin[oneIn].prevout.n].scriptPubKey.IsPayToCryptoCondition(inP) &&
                                 inP.IsValid() &&
                                 (inP.evalCode == EVAL_NOTARY_EVIDENCE || inP.evalCode == EVAL_FINALIZE_NOTARIZATION))
@@ -3835,6 +3781,39 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                                                     }
                                                 }
                                             };
+
+                                            // an output of another transaction, read in place from the mempool or, unspent, from the view or
+                                            // the chain's UTXO set, never the block store. mempool admission builds this descriptor on a view
+                                            // that holds this transaction's inputs only, so the view alone finds no other transaction
+                                            auto standingOut = [&view](const uint256 &txid, int32_t n, CTxOut &outRet) -> bool
+                                            {
+                                                {
+                                                    LOCK(mempool.cs);
+                                                    auto poolIt = mempool.mapTx.find(txid);
+                                                    if (poolIt != mempool.mapTx.end())
+                                                    {
+                                                        const CTransaction &poolTx = poolIt->GetTx();
+                                                        if (n < 0 || n >= poolTx.vout.size())
+                                                        {
+                                                            return false;
+                                                        }
+                                                        outRet = poolTx.vout[n];
+                                                        return true;
+                                                    }
+                                                }
+                                                const CCoins *coins = view.AccessCoins(txid);
+                                                if (!coins)
+                                                {
+                                                    coins = pcoinsTip->AccessCoins(txid);
+                                                }
+                                                if (coins && n >= 0 && coins->IsAvailable(n))
+                                                {
+                                                    outRet = coins->vout[n];
+                                                    return true;
+                                                }
+                                                return false;
+                                            };
+
                                             std::vector<std::pair<CInputDescriptor, uint32_t>> standingPendings;
                                             ConnectedChains.GetUnspentByIndex(pendingKey, standingPendings, false);
                                             for (auto &onePending : standingPendings)
@@ -3852,25 +3831,24 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                                                 {
                                                     continue;
                                                 }
-                                                const CCoins *priorCoins = view.AccessCoins(priorOut.hash);
                                                 std::set<int32_t> priorEvidenceOuts(priorOF.evidenceOutputs.begin(), priorOF.evidenceOutputs.end());
                                                 for (auto oneEvidenceOut : priorEvidenceOuts)
                                                 {
-                                                    if (priorCoins && oneEvidenceOut >= 0 && priorCoins->IsAvailable(oneEvidenceOut))
+                                                    CTxOut priorEvidenceOut;
+                                                    if (standingOut(priorOut.hash, oneEvidenceOut, priorEvidenceOut))
                                                     {
-                                                        eraseSigners(priorOut.hash, priorCoins->vout[oneEvidenceOut]);
+                                                        eraseSigners(priorOut.hash, priorEvidenceOut);
                                                     }
                                                 }
                                             }
                                             // a pending on the notarization's own transaction references its output with a null hash and is
                                             // indexed under that form, so it is read from the notarization transaction already in hand
-                                            const CCoins *notarizationCoins = view.AccessCoins(of.output.hash);
-                                            for (int ownOut = 0; notarizationCoins && ownOut < notarizationTx.vout.size(); ownOut++)
+                                            for (int ownOut = 0; ownOut < notarizationTx.vout.size(); ownOut++)
                                             {
                                                 COptCCParams ownP;
                                                 CObjectFinalization ownOF;
-                                                if (notarizationCoins->IsAvailable(ownOut) &&
-                                                    !spentByThisTx.count(CUTXORef(of.output.hash, ownOut)) &&
+                                                CTxOut ownStanding;
+                                                if (!spentByThisTx.count(CUTXORef(of.output.hash, ownOut)) &&
                                                     notarizationTx.vout[ownOut].scriptPubKey.IsPayToCryptoCondition(ownP) &&
                                                     ownP.IsValid() &&
                                                     ownP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
@@ -3878,7 +3856,8 @@ CReserveTransactionDescriptor::CReserveTransactionDescriptor(const CTransaction 
                                                     (ownOF = CObjectFinalization(ownP.vData[0])).IsValid() &&
                                                     ownOF.IsPending() &&
                                                     ownOF.output.hash.IsNull() &&
-                                                    ownOF.output.n == of.output.n)
+                                                    ownOF.output.n == of.output.n &&
+                                                    standingOut(of.output.hash, ownOut, ownStanding))
                                                 {
                                                     for (auto oneEvidenceOut : std::set<int32_t>(ownOF.evidenceOutputs.begin(), ownOF.evidenceOutputs.end()))
                                                     {
@@ -4301,15 +4280,27 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                 LogPrintf("%s: Invalid fee currency for next leg of transfer %s\n", __func__, nextLegTransfer.ToUniValue().write(1,2).c_str());
                 return false;
             }
+            bool auxKeysOk = true;
+            for (int i = 0; i < nextLegTransfer.destination.AuxDestCount(); i++)
+            {
+                CTransferDestination oneAux = nextLegTransfer.destination.GetAuxDest(i);
+                if (oneAux.TypeNoFlags() == CTransferDestination::DEST_PK && !CPubKey(oneAux.destination).IsValid())
+                {
+                    auxKeysOk = false;
+                    break;
+                }
+            }
             CDataStream ds(SER_DISK, PROTOCOL_VERSION);
             bool nextLegOk = feeCurrencyOk &&
                              (!payoutOnFailure ||
-                              (!(IsMint() && nextLegTransfer.IsCurrencyExport()) &&                                                                 // a minted currency export never registers (A)
+                              (!(IsMint() && nextLegTransfer.IsCurrencyExport()) &&                                                                 // a minted currency export never registers
                                !(nextSys.IsGateway() && ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisableGatewayCrossChainKey())) &&
-                               !(nextSys.GetID() != ASSETCHAINS_CHAINID && ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisablePBaaSCrossChainKey())) && // cross-chain keys (C)
-                               (!nextLegTransfer.IsIdentityExport() || GetSerializeSize(ds, nextLegTransfer) <= MAX_IDENTITYEXPORT_SIZE) &&         // identity size at import height (D)
-                               nextSys.IsValidTransferDestinationType(nextLegTransfer.destination.TypeNoFlags()) &&                               // destination type for the next system (E)
-                               (nextSys.proofProtocol != CCurrencyDefinition::PROOF_ETHNOTARIZATION ||                                            // §344's Ethereum rule (E')
+                               !(nextSys.GetID() != ASSETCHAINS_CHAINID && ConnectedChains.activeUpgradesByKey.count(ConnectedChains.DisablePBaaSCrossChainKey())) && // cross-chain keys
+                               (!nextLegTransfer.IsIdentityExport() || GetSerializeSize(ds, nextLegTransfer) <= MAX_IDENTITYEXPORT_SIZE) &&         // identity size at import height
+                               nextSys.IsValidTransferDestinationType(nextLegTransfer.destination.TypeNoFlags()) &&                               // destination type for the next system
+                               auxKeysOk &&                                                                                                       // a public key auxiliary destination holds a key
+                               nextLegTransfer.destination.TypeNoFlags() != CTransferDestination::DEST_SH &&                                      // a script hash is not a transfer destination
+                               (nextSys.proofProtocol != CCurrencyDefinition::PROOF_ETHNOTARIZATION ||
                                 nextLegTransfer.destination.TypeNoFlags() == CTransferDestination::DEST_ETH ||
                                 (nextLegTransfer.IsCurrencyExport() && nextLegTransfer.destination.TypeNoFlags() == CTransferDestination::DEST_REGISTERCURRENCY))));
             if (!nextLegOk)
@@ -4431,6 +4422,15 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
                 if (dest.which() == COptCCParams::ADDRTYPE_SH)
                 {
                     dest = CIdentityID(ASSETCHAINS_CHAINID);
+                    for (int i = 0; i < destination.AuxDestCount(); i++)
+                    {
+                        CTxDestination oneAux = TransferDestinationToDestination(destination.GetAuxDest(i));
+                        if (oneAux.which() == COptCCParams::ADDRTYPE_ID || oneAux.which() == COptCCParams::ADDRTYPE_PKH)
+                        {
+                            dest = oneAux;
+                            break;
+                        }
+                    }
                 }
                 std::vector<CTxDestination> dests = std::vector<CTxDestination>({dest});
                 CTokenOutput ro = CTokenOutput(reserves);
@@ -4509,6 +4509,19 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
             else
             {
                 exportedCurrencies.insert(FirstCurrency());
+            }
+
+            // a smart output's key is an identity, a public key or a key hash. when the destination resolved above is none of
+            // them, the definition is keyed as a registration without a leg is, and failing that to the definition contract key
+            if (dest.which() != COptCCParams::ADDRTYPE_ID && dest.which() != COptCCParams::ADDRTYPE_PK && dest.which() != COptCCParams::ADDRTYPE_PKH)
+            {
+                dest = TransferDestinationToDestination(destination);
+                if (dest.which() != COptCCParams::ADDRTYPE_ID && dest.which() != COptCCParams::ADDRTYPE_PK && dest.which() != COptCCParams::ADDRTYPE_PKH)
+                {
+                    CCcontract_info CC;
+                    CCcontract_info *cp = CCinit(&CC, EVAL_CURRENCY_DEFINITION);
+                    dest = CTxDestination(CPubKey(ParseHex(CC.CChexstr)));
+                }
             }
             txOut = CTxOut(nativeAmount, MakeMofNCCScript(CConditionObj<CCurrencyDefinition>(EVAL_CURRENCY_DEFINITION, std::vector<CTxDestination>({dest}), 1, &registeredCurrency)));
             return true;
@@ -4720,6 +4733,22 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
         }
         else
         {
+            // from the second window a token payout addressed to a script hash, which cannot hold one, goes to the
+            // transfer's first identity or key hash auxiliary destination, or to the chain identity when it has none,
+            // so the import that carries it is still built and checked
+            if (payoutOnFailure && dest.which() == COptCCParams::ADDRTYPE_SH)
+            {
+                dest = CIdentityID(ASSETCHAINS_CHAINID);
+                for (int i = 0; i < destination.AuxDestCount(); i++)
+                {
+                    CTxDestination oneAux = TransferDestinationToDestination(destination.GetAuxDest(i));
+                    if (oneAux.which() == COptCCParams::ADDRTYPE_ID || oneAux.which() == COptCCParams::ADDRTYPE_PKH)
+                    {
+                        dest = oneAux;
+                        break;
+                    }
+                }
+            }
             if (dest.which() == COptCCParams::ADDRTYPE_ID ||
                 dest.which() == COptCCParams::ADDRTYPE_PK ||
                 dest.which() == COptCCParams::ADDRTYPE_PKH)
@@ -6191,10 +6220,9 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
 
                         if (curTransfer.IsReserveToReserve())
                         {
-                            // we need to convert once more from fractional to a reserve currency
-                            // we burn 0.025% of the fractional that was converted, and convert the rest to
-                            // the specified reserve. since the burn depends on the first conversion, which
-                            // it is not involved in, it is tracked separately and applied after the first conversion
+                            // the doubled conversion fee was already taken from the source amount,
+                            // in the source currency, before the first conversion; all of the fractional
+                            // amount converts to the specified reserve at its via price
                             outputCurrencyID = curTransfer.secondReserveID;
                             int32_t outputCurrencyIdx = currencyIndexMap[outputCurrencyID];
                             newCurrencyConverted = CCurrencyState::NativeToReserveRaw(newCurrencyConverted, importCurrencyState.viaConversionPrice[outputCurrencyIdx], true, !isAfterSecondBridgeCleanupWindowStarts);
@@ -6882,6 +6910,16 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
                 }
                 else
                 {
+                    // the launch prices leave out the system's currency, which this currency must hold beside another reserve
+                    if (systemDestIdx < 0 ||
+                        tempCurrencyState.weights.size() < 2 ||
+                        systemDestIdx >= (int)tempCurrencyState.weights.size() ||
+                        systemDestIdx >= (int)tempCurrencyState.currencies.size() ||
+                        systemDestIdx >= (int)tempCurrencyState.reserves.size())
+                    {
+                        LogPrintf("%s: currency %s does not hold its system's currency beside another reserve\n", __func__, importCurrencyDef.name.c_str());
+                        return false;
+                    }
                     CAmount systemDestPrice = tempCurrencyState.PriceInReserve(systemDestIdx);
                     tempCurrencyState.currencies.erase(tempCurrencyState.currencies.begin() + systemDestIdx);
                     tempCurrencyState.reserves.erase(tempCurrencyState.reserves.begin() + systemDestIdx);
@@ -6921,6 +6959,16 @@ bool CReserveTransactionDescriptor::AddReserveTransferImportOutputs(const CCurre
             }
             else
             {
+                // the launch prices leave out the system's currency, which this currency must hold beside another reserve
+                if (systemDestIdx < 0 ||
+                    tempCurrencyState.weights.size() < 2 ||
+                    systemDestIdx >= (int)tempCurrencyState.weights.size() ||
+                    systemDestIdx >= (int)tempCurrencyState.currencies.size() ||
+                    systemDestIdx >= (int)tempCurrencyState.reserves.size())
+                {
+                    LogPrintf("%s: currency %s does not hold its system's currency beside another reserve\n", __func__, importCurrencyDef.name.c_str());
+                    return false;
+                }
                 tempCurrencyState.currencies.erase(tempCurrencyState.currencies.begin() + systemDestIdx);
                 tempCurrencyState.reserves.erase(tempCurrencyState.reserves.begin() + systemDestIdx);
                 int32_t sysWeight = tempCurrencyState.weights[systemDestIdx];
@@ -7490,13 +7538,12 @@ CAmount CReserveTransactionDescriptor::CalculateDelayedFees(CAmount &nTotalIn, C
                         CPBaaSNotarization importNotarization;
                         CCurrencyDefinition destSystem;
                         std::vector<CReserveTransfer> reserveTransfers;
-                        std::vector<CTransaction> arbTxes;
                         std::vector<CUTXORef> arbTxOuts;
                         CValidationState state;
                         if (pOrphanArbs &&
                             (cci = CCrossChainImport(p.vData[0])).IsValid() &&
                             !cci.IsSourceSystemImport() &&
-                            (reserveTransfers = cci.GetArbitrageTransfers(*ptx, state, nHeight, &arbTxes, &arbTxOuts)).size() &&
+                            (reserveTransfers = cci.GetArbitrageTransfers(*ptx, state, nHeight, nullptr, &arbTxOuts)).size() &&
                             state.IsValid())
                         {
                             for (auto &oneRef : arbTxOuts)
@@ -8283,7 +8330,7 @@ int64_t CCostBasisTracker::WeightedAverageCostBasis(const uint160 &currencyID, u
     for (auto oneIter = startIter; oneIter != endIter && curBlockTime >= std::get<1>(oneIter->first); oneIter++)
     {
         totalWeight += oneIter->second;
-        totalOfCostBases += std::get<2>(oneIter->first);
+        totalOfCostBases += arith_uint256((uint64_t)std::get<2>(oneIter->first)) * arith_uint256((uint64_t)oneIter->second);
     }
     return totalWeight == 0 ? 0 : (totalOfCostBases / totalWeight).GetLow64();
 }

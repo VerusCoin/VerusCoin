@@ -9,8 +9,6 @@ const int32_t numVersions = 2;
 CActivationHeight CConstVerusSolutionVector::activationHeight = CActivationHeight();
 CConstVerusSolutionVector CVerusSolutionVector::solutionTools;
 
-bool CCompactSolutionVector::useCompression = true;
-
 void CConstVerusSolutionVector::SetPBaaSHeader(std::vector<unsigned char> &vch, const CPBaaSBlockHeader &pbh, int32_t idx)
 {
     if (idx < GetDescriptor(vch).numPBaaSHeaders)
@@ -64,7 +62,7 @@ CPBaaSBlockHeader::CPBaaSBlockHeader(const uint160 &cID, const CPBaaSPreHeader &
 {
     CBLAKE2bWriter hw(SER_GETHASH, PROTOCOL_VERSION);
 
-    // all core data besides version, and solution, which are shared across all headers 
+    // all core data besides version, and solution, which are shared across all headers
     hw << pbph;
 
     hashPreHeader = hw.GetHash();

@@ -102,6 +102,13 @@ public:
 
     bool operator()(const libzcash::GrothProof& proof) const
     {
+        // a context that asks for no verification gets none: the proof is verified with the strict verifier
+        // when the transaction enters the mempool and when its block is connected
+        if (!verifier.PerformsVerification())
+        {
+            return true;
+        }
+
         uint256 h_sig = params.h_sig(jsdesc.randomSeed, jsdesc.nullifiers, joinSplitPubKey);
 
         return librustzcash_sprout_verify(

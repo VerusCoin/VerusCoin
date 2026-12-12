@@ -419,10 +419,18 @@ TransactionBuilderResult TransactionBuilder::Build(bool throwTxWithPartialSig)
                     }
                 }
 
-                // one output for all reserves, change gets combined
-                // we should separate, or remove any currency that is not whitelisted if specified after whitelist is supported
-                CTokenOutput to(reserveChange);
-                AddTransparentOutput(MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, dest, 1, &to)), hasNativeChange ? change : 0);
+                // one output for all remaining reserves, change gets combined. when the split above left no reserve
+                // change, native change goes out as it does for a transaction without reserves, and nothing is made
+                // for an empty remainder
+                if (reserveChange > CCurrencyValueMap())
+                {
+                    CTokenOutput to(reserveChange);
+                    AddTransparentOutput(MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, dest, 1, &to)), hasNativeChange ? change : 0);
+                }
+                else if (hasNativeChange)
+                {
+                    AddTransparentOutput(tChangeAddr.value(), change);
+                }
             }
             else if (saplingChangeAddr)
             {

@@ -210,7 +210,7 @@ void AsyncRPCOperation_mergetoaddress::main()
 
 // Notes:
 // 1. #1359 Currently there is no limit set on the number of joinsplits, so size of tx could be invalid.
-// 2. #1277 Spendable notes are not locked, so an operation running in parallel could also try to use them.
+// 2. #1277 Input notes are locked in the constructor and unlocked when main() returns or the operation is cancelled.
 bool AsyncRPCOperation_mergetoaddress::main_impl()
 {
     assert(isToTaddr_ != isToZaddr_);
@@ -294,7 +294,7 @@ bool AsyncRPCOperation_mergetoaddress::main_impl()
      * SCENARIO #0
      *
      * Sprout not involved, so we just use the TransactionBuilder and we're done.
-     * 
+     *
      * This is based on code from AsyncRPCOperation_sendmany::main_impl() and should be refactored.
      */
     if (isUsingBuilder_) {

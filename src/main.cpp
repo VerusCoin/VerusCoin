@@ -116,7 +116,38 @@ CFeeRate minRelayTxFee = CFeeRate(DEFAULT_MIN_RELAY_TX_FEE);
 
 CTxMemPool mempool(::minRelayTxFee);
 
-LRUCache<std::pair<uint256, uint32_t>, std::tuple<uint256, CInputDescriptor, CReserveTransfer>> reserveTransferCache(6000); // reserve transfers are entered here as processed, <<txid, outnum>, <blockHash, CInputDescriptor, CReserveTransfer>>
+LRUCache<std::pair<uint256, uint32_t>, std::tuple<uint256, CInputDescriptor, CReserveTransfer>> reserveTransferCache(80000); // reserve transfers are entered here as processed, <<txid, outnum>, <blockHash, CInputDescriptor, CReserveTransfer>>
+
+// whole solutions of block index entries, which hold only the prefix themselves. the fixed map holds every entry
+// whose record is not yet in the block index database, and the entries near the tip; it is what makes a prefix-only
+// entry safe to write. the cache holds solutions read back from disk and only saves reads. cs_blockSolutions guards
+// the map and its byte count and is a leaf lock: nothing else is locked while it is held
+CCriticalSection cs_blockSolutions;
+std::map<uint256, std::vector<unsigned char>> mapPinnedSolutions;
+size_t nPinnedSolutionBytes = 0;
+size_t nPinnedSolutionBytesKept = 0;
+LRUCache<uint256, std::vector<unsigned char>> blockSolutionCache(DEFAULT_BLOCK_SOLUTION_CACHE, 0.1, true);
+
+void PinBlockSolution(const uint256 &hash, const std::vector<unsigned char> &solution)
+{
+    LOCK(cs_blockSolutions);
+    if (mapPinnedSolutions.insert(std::make_pair(hash, solution)).second)
+    {
+        nPinnedSolutionBytes += solution.size();
+    }
+}
+
+bool GetPinnedBlockSolution(const uint256 &hash, std::vector<unsigned char> &solution)
+{
+    LOCK(cs_blockSolutions);
+    auto it = mapPinnedSolutions.find(hash);
+    if (it == mapPinnedSolutions.end())
+    {
+        return false;
+    }
+    solution = it->second;
+    return true;
+}
 
 struct IteratorComparator
 {
@@ -1512,6 +1543,18 @@ bool ContextualCheckTransaction(
                     }
                     return state.DoS(dosLevel, error("%s", rejectReason.c_str()), REJECT_INVALID, "bad-txns-failed-precheck");
                 }
+                // a definition or a notarization that has passed its precheck may be relied on by a later output of this
+                // transaction; the last one checked for a currency is the one recorded
+                if (p.evalCode == EVAL_CURRENCY_DEFINITION && p.vData.size())
+                {
+                    CCurrencyDefinition checkedDefinition(p.vData[0]);
+                    PrecheckTxContext().definitionsChecked[checkedDefinition.GetID()] = ::AsVector(checkedDefinition);
+                }
+                else if ((p.evalCode == EVAL_ACCEPTEDNOTARIZATION || p.evalCode == EVAL_EARNEDNOTARIZATION) && p.vData.size())
+                {
+                    CPBaaSNotarization checkedNotarization(p.vData[0]);
+                    PrecheckTxContext().notarizationsChecked[checkedNotarization.currencyID] = ::AsVector(checkedNotarization);
+                }
             }
         }
     }
@@ -2305,7 +2348,7 @@ bool AcceptToMemoryPoolInt(CTxMemPool& pool, CValidationState &state, const CTra
             const CCoins *coins = view.AccessCoins(txin.prevout.hash);
             if (coins->IsCoinBase() &&
                 !coins->vout[txin.prevout.n].scriptPubKey.IsInstantSpend() &&
-                !(coins->nHeight == 1 && !IsVerusActive()))
+                !(coins->nHeight == 1 && !isVerusActive))
             {
                 fSpendsCoinbase = true;
                 break;
@@ -3170,6 +3213,7 @@ bool CScriptCheck::operator()() {
     ServerTransactionSignatureChecker checker(ptxTo, nIn, amount, cacheStore, *txdata);
     checker.SetIDMap(idMap);
     checker.SetExcludePublishedSigners(excludePublishedSigners);
+    checker.SetSpentScript(&scriptPubKey);
     if (!VerifyScript(scriptSig, scriptPubKey, nFlags, checker, consensusBranchId, &error)) {
         return ::error("CScriptCheck(): %s:%u VerifySignature failed: %s", ptxTo->vin[nIn].prevout.hash.GetHex(), ptxTo->vin[nIn].prevout.n, ScriptErrorString(error));
     }
@@ -3538,6 +3582,81 @@ namespace {
 
 } // anon namespace
 
+// the whole solution of a block index entry: from the fixed map, then the cache, then the block file, since the
+// entry already holds the position, then the block index database record, which is the authority and serves a
+// block without data. whatever is read from disk is accepted only if the rebuilt header is the entry's header
+bool ReadBlockIndexSolution(const CBlockIndex *pindex, std::vector<unsigned char> &solution)
+{
+    uint256 hash = pindex->GetBlockHash();
+    if (GetPinnedBlockSolution(hash, solution))
+    {
+        return true;
+    }
+    solution = blockSolutionCache.Get(hash);
+    if (solution.size())
+    {
+        return true;
+    }
+
+    CBlockHeader want = pindex->GetBlockHeaderPrefix();
+    auto isEntryHeader = [&](const CBlockHeader &header) {
+        return header.nSolution.size() == pindex->nSolution.size() &&
+               header.nSolution.size() >= want.nSolution.size() &&
+               std::equal(want.nSolution.begin(), want.nSolution.end(), header.nSolution.begin()) &&
+               header.nVersion == want.nVersion &&
+               header.hashPrevBlock == want.hashPrevBlock &&
+               header.hashMerkleRoot == want.hashMerkleRoot &&
+               header.hashFinalSaplingRoot == want.hashFinalSaplingRoot &&
+               header.nTime == want.nTime &&
+               header.nBits == want.nBits &&
+               header.nNonce == want.nNonce &&
+               header.GetHash() == hash;
+    };
+
+    if (pindex->nStatus & BLOCK_HAVE_DATA)
+    {
+        CAutoFile filein(OpenBlockFile(pindex->GetBlockPos(), true), SER_DISK, CLIENT_VERSION);
+        if (!filein.IsNull())
+        {
+            try
+            {
+                CBlockHeader header;
+                filein >> header;
+                if (isEntryHeader(header))
+                {
+                    solution = header.nSolution;
+                }
+            }
+            catch (const std::exception &e)
+            {
+                LogPrintf("%s: block file read failed for %s: %s\n", __func__, hash.GetHex(), e.what());
+            }
+        }
+    }
+
+    if (!solution.size())
+    {
+        CDiskBlockIndex stored;
+        if (pblocktree->ReadBlockIndex(hash, stored) && stored.nSolution.IsWhole())
+        {
+            CBlockHeader header = want;
+            header.nSolution = stored.nSolution.FullSolution();
+            if (isEntryHeader(header))
+            {
+                solution = header.nSolution;
+            }
+        }
+    }
+
+    if (!solution.size())
+    {
+        AbortNode(strprintf("Failed to read the header solution of block %s", hash.GetHex()));
+        return false;
+    }
+    blockSolutionCache.Put(hash, solution);
+    return true;
+}
+
 /**
  * Apply the undo operation of a CTxInUndo to the given chain state.
  * @param undo The undo object.
@@ -3633,7 +3752,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, CValidationState& s
                 nHeight == CConstVerusSolutionVector::activationHeight.GetVersionActivationHeight(v) &&
                 pindex->nTime >= timeStart &&
                 (pindex->pprev->nTime < timeStart ||
-                 CConstVerusSolutionVector::Version(pindex->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7))
+                 pindex->pprev->SolutionVersion() < CActivationHeight::SOLUTION_VERUSV7))
             {
                 LogPrintf("%s: Reverting activation height for version %d solution back to default (pending time activation)\n", __func__, v);
                 CConstVerusSolutionVector::activationHeight.SetActivationHeight(v, CActivationHeight::DEFAULT_UPGRADE_HEIGHT, false);
@@ -4303,6 +4422,7 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
         CCoinbaseCurrencyState currencyState = prevCurrencyState;
 
         std::map<uint160, std::pair<int32_t, int32_t>> exportTransferCount;
+        int64_t importTransferCount = 0;
         std::map<uint160, int32_t> currencyExportTransferCount;
         std::map<uint160, int32_t> identityExportTransferCount;
         bool isPBaaS = CConstVerusSolutionVector::GetVersionByHeight(nHeight) >= CActivationHeight::ACTIVATE_PBAAS;
@@ -4516,16 +4636,24 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
                                 CPBaaSNotarization importNotarization;
                                 CCurrencyDefinition destSystem;
                                 std::vector<CReserveTransfer> reserveTransfers;
-                                std::vector<CTransaction> arbTxes;
                                 std::vector<CUTXORef> arbTxOuts;
                                 if ((cci = CCrossChainImport(p.vData[0])).IsValid() &&
                                     !cci.IsSourceSystemImport() &&
-                                    (reserveTransfers = cci.GetArbitrageTransfers(tx, state, nHeight, &arbTxes, &arbTxOuts)).size())
+                                    (reserveTransfers = cci.GetArbitrageTransfers(tx, state, nHeight, nullptr, &arbTxOuts)).size())
                                 {
                                     for (auto &oneRef : arbTxOuts)
                                     {
                                         orphanArbs.erase(oneRef);
                                     }
+                                }
+                                // the reserve transfers imported in one block are limited in proportion to block time
+                                std::vector<CReserveTransfer> importedTransfers;
+                                if (cci.IsValid() &&
+                                    !cci.IsSourceSystemImport() &&
+                                    cci.GetImportInfo(tx, nHeight, j, ccx, sysCCI, sysCCIOut, importNotarization, notarizationOut, evidenceOutStart, evidenceOutEnd, importedTransfers) &&
+                                    (importTransferCount += importedTransfers.size()) > thisChain.MaxAllImportTransfersPerBlock())
+                                {
+                                    return state.DoS(10, error("%s: attempt to submit block that imports too many reserve transfers", __func__), REJECT_INVALID, "bad-blk-too-many-import-transfers");
                                 }
                                 break;
                             }
@@ -5390,8 +5518,8 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     std::vector<std::pair<int32_t, int32_t>> solVersionHeightUpdates;
     if (CConstVerusSolutionVector::activationHeight.ActiveVersion(pindex->GetHeight()) > CActivationHeight::SOLUTION_VERUSV6)
     {
-        uint32_t curSolVersion = CConstVerusSolutionVector::Version(pindex->nSolution.nSolution());
-        uint32_t prevSolVersion = CConstVerusSolutionVector::Version(pindex->pprev->nSolution.nSolution());
+        uint32_t curSolVersion = pindex->SolutionVersion();
+        uint32_t prevSolVersion = pindex->pprev->SolutionVersion();
         int32_t ruleVersion = CConstVerusSolutionVector::activationHeight.RuleVersion(nHeight, pindex->nTime, pindex->pprev->nTime, prevSolVersion);
         if (curSolVersion != ruleVersion)
         {
@@ -5672,10 +5800,17 @@ bool static FlushStateToDisk(CValidationState &state, FlushStateMode mode) {
         bool fPeriodicWrite = mode == FLUSH_STATE_PERIODIC && nNow > nLastWrite + (int64_t)DATABASE_WRITE_INTERVAL * 1000000;
         // It's been very long since we flushed the cache. Do this infrequently, to optimize cache usage.
         bool fPeriodicFlush = mode == FLUSH_STATE_PERIODIC && nNow > nLastFlush + (int64_t)DATABASE_FLUSH_INTERVAL * 1000000;
+        // many solutions are waiting for their block index record, as when headers arrive far ahead of blocks
+        bool fSolutionsLarge = false;
+        if (mode == FLUSH_STATE_PERIODIC)
+        {
+            LOCK(cs_blockSolutions);
+            fSolutionsLarge = nPinnedSolutionBytes > (nPinnedSolutionBytesKept + MAX_PINNED_SOLUTION_BYTES);
+        }
         // Combine all conditions that result in a full cache flush.
         bool fDoFullFlush = (mode == FLUSH_STATE_ALWAYS) || fCacheLarge || fCacheCritical || fPeriodicFlush || fFlushForPrune;
         // Write blocks and block index to disk.
-        if (fDoFullFlush || fPeriodicWrite) {
+        if (fDoFullFlush || fPeriodicWrite || fSolutionsLarge) {
             // Depend on nMinDiskSpace to ensure we can write block index
             if (!CheckDiskSpace(0))
                 return state.Error("out of disk space");
@@ -5690,13 +5825,41 @@ bool static FlushStateToDisk(CValidationState &state, FlushStateMode mode) {
                     setDirtyFileInfo.erase(it++);
                 }
                 std::vector<const CBlockIndex*> vBlocks;
+                std::vector<CBlockIndex*> vWritten;
                 vBlocks.reserve(setDirtyBlockIndex.size());
+                vWritten.reserve(setDirtyBlockIndex.size());
                 for (set<CBlockIndex*>::iterator it = setDirtyBlockIndex.begin(); it != setDirtyBlockIndex.end(); ) {
                     vBlocks.push_back(*it);
+                    vWritten.push_back(*it);
                     setDirtyBlockIndex.erase(it++);
                 }
                 if (!pblocktree->WriteBatchSync(vFiles, nLastBlockFile, vBlocks)) {
                     return AbortNode(state, "Failed to write to block index database");
+                }
+                // each record just written holds its entry's whole solution
+                for (auto pindexWritten : vWritten)
+                {
+                    pindexWritten->statusFlags |= CBlockIndex::SOLUTION_STORED;
+                }
+                // a solution leaves the fixed map once its record is stored and its entry is away from the tip
+                {
+                    LOCK(cs_blockSolutions);
+                    for (auto it = mapPinnedSolutions.begin(); it != mapPinnedSolutions.end(); )
+                    {
+                        BlockMap::iterator indexIt = mapBlockIndex.find(it->first);
+                        if (indexIt == mapBlockIndex.end() ||
+                            ((indexIt->second->statusFlags & CBlockIndex::SOLUTION_STORED) &&
+                             std::abs((int64_t)indexIt->second->GetHeight() - (int64_t)chainActive.Height()) > BLOCK_SOLUTION_KEEP_DEPTH))
+                        {
+                            nPinnedSolutionBytes -= it->second.size();
+                            it = mapPinnedSolutions.erase(it);
+                        }
+                        else
+                        {
+                            ++it;
+                        }
+                    }
+                    nPinnedSolutionBytesKept = nPinnedSolutionBytes;
                 }
             }
             // Finally remove any pruned files
@@ -6546,6 +6709,15 @@ CBlockIndex* AddToBlockIndex(const CBlockHeader& block)
     // Construct new block index object
     CBlockIndex* pindexNew = new CBlockIndex(block);
     assert(pindexNew);
+
+    // the whole solution goes to the fixed map and the entry keeps the prefix. this is the only place a new entry
+    // is shortened, and it is not yet visible to any other thread
+    if (pindexNew->nSolution.size() > sizeof(CPBaaSSolutionDescriptor))
+    {
+        PinBlockSolution(hash, block.nSolution);
+        pindexNew->nSolution.KeepPrefixOnly();
+    }
+
     // We assign the sequence id to blocks only when the full data is available,
     // to avoid miners withholding blocks but broadcasting headers, to get a
     // competitive advantage.
@@ -7166,7 +7338,7 @@ bool ContextualCheckBlock(
                             CConstVerusSolutionVector::activationHeight.RuleVersion(nHeight,
                                                                                    block.nTime,
                                                                                    pindexPrev->nTime,
-                                                                                   CConstVerusSolutionVector::Version(pindexPrev->nSolution.nSolution())) :
+                                                                                   pindexPrev->SolutionVersion()) :
                             solutionVersion;
 
         if (ruleVersion >= CActivationHeight::SOLUTION_VERUSV7)
@@ -7403,7 +7575,7 @@ static bool AcceptBlock(int32_t *futureblockp, const CBlock& block, CValidationS
 
     // the index entry was built from a header with this hash; the body must carry that header. The hash covers everything
     // but the standard fields and the two MMR roots, which are compared here, both sides through the header accessor
-    CBlockHeader idxHdr = pindex->GetBlockHeader();
+    CBlockHeader idxHdr = pindex->GetBlockHeaderPrefix();
     if (block.hashPrevBlock != idxHdr.hashPrevBlock || block.hashMerkleRoot != idxHdr.hashMerkleRoot ||
         block.hashFinalSaplingRoot != idxHdr.hashFinalSaplingRoot || block.nBits != idxHdr.nBits ||
         block.nNonce != idxHdr.nNonce || block.nTime != idxHdr.nTime || block.nVersion != idxHdr.nVersion ||
@@ -7434,6 +7606,17 @@ static bool AcceptBlock(int32_t *futureblockp, const CBlock& block, CValidationS
         if (pindex->nTx != 0) return true;  // This is a previously-processed block that was pruned
         if (!fHasMoreWork) return true;     // Don't process less-work chains
         if (fTooFarAhead) return true;      // Block height is too high
+    }
+
+    // the body brings the whole header again. if this entry's solution was already released, it goes back in the
+    // fixed map, so the record written for this block needs no read of the old one
+    if (!pindex->nSolution.IsWhole() && block.nSolution.size() == pindex->nSolution.size())
+    {
+        std::vector<unsigned char> prefix = pindex->nSolution.Prefix();
+        if (block.nSolution.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), block.nSolution.begin()))
+        {
+            PinBlockSolution(pindex->GetBlockHash(), block.nSolution);
+        }
     }
 
     // See method docstring for why this is always disabled
@@ -8403,6 +8586,12 @@ void UnloadBlockIndex()
     nQueuedValidatedHeaders = 0;
     nPreferredDownload = 0;
     setDirtyBlockIndex.clear();
+    {
+        LOCK(cs_blockSolutions);
+        mapPinnedSolutions.clear();
+        nPinnedSolutionBytes = 0;
+        nPinnedSolutionBytesKept = 0;
+    }
     setDirtyFileInfo.clear();
     mapNodeState.clear();
     recentRejects.reset(NULL);
@@ -9153,7 +9342,9 @@ void static ProcessOrphanTx(const CChainParams& chainparams, std::set<uint256>& 
             done = true;
         } else if (!fMissingInputs2) {
             int nDos = 0;
-            if (stateDummy.IsInvalid(nDos) && nDos > 0) {
+            if (stateDummy.IsInvalid(nDos) && nDos > 0 &&
+                !(stateDummy.GetRejectReason() == "bad-txns-failed-precheck" && nDos <= 1))
+            {
                 // Punish peer that gave us an invalid orphan tx
                 Misbehaving(fromPeer, nDos);
                 setMisbehaving.insert(fromPeer);
@@ -9715,9 +9906,11 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
             for (; pindex; pindex = chainActive.Next(pindex))
             {
                 CBlockHeader h = pindex->GetBlockHeader();
-                //printf("size.%i, solution size.%i\n", (int)sizeof(h), (int)h.nSolution.size());
-                //printf("hash.%s prevhash.%s nonce.%s\n", h.GetHash().ToString().c_str(), h.hashPrevBlock.ToString().c_str(), h.nNonce.ToString().c_str());
-                vHeaders.push_back(pindex->GetBlockHeader());
+                if (h.IsNull())
+                {
+                    break;
+                }
+                vHeaders.push_back(h);
                 if (--nLimit <= 0 || pindex->GetBlockHash() == hashStop)
                     break;
             }
@@ -9885,6 +10078,12 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 sendReject = false;
                 nDoS = 0;
             }
+            else if (state.GetRejectReason() == "bad-txns-failed-precheck" && nDoS <= 1)
+            {
+                // a precheck that gave no score of its own can fail on this node's height alone, with the sender one
+                // block ahead or behind, so the sender is not scored. a failure the precheck scored keeps its score
+                nDoS = 0;
+            }
             if (sendReject)
             {
                 pfrom->PushMessage("reject", strCommand, state.GetRejectCode(),
@@ -10019,6 +10218,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
                 }
             }
         }
+
+        CValidationState flushState;
+        FlushStateToDisk(flushState, FLUSH_STATE_PERIODIC);
 
         if (pindexLast)
             UpdateBlockAvailability(pfrom->GetId(), pindexLast->GetBlockHash());
@@ -10290,15 +10492,18 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
 
     else if (strCommand == "filteradd")
     {
-        vector<unsigned char> vData;
-        vRecv >> vData;
-
         // Nodes must NEVER send a data item bigger than the max size for a script data object,
-        // and thus, the maximum size any matched object can have) in a filteradd message
+        // and thus, the maximum size any matched object can have) in a filteradd message. the stated
+        // length is tested before anything is sized from it
+        uint64_t nDataSize = ReadCompactSize(vRecv);
+        vector<unsigned char> vData;
         bool bad = false;
-        if (vData.size() > CScript::MAX_SCRIPT_ELEMENT_SIZE) {
+        if (nDataSize > CScript::MAX_SCRIPT_ELEMENT_SIZE) {
             bad = true;
         } else {
+            vData.resize(nDataSize);
+            if (nDataSize)
+                vRecv.read((char *)&vData[0], nDataSize);
             LOCK(pfrom->cs_filter);
             if (pfrom->pfilter) {
                 pfrom->pfilter->insert(vData);
@@ -10767,6 +10972,9 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
                     {
                         if (nRelayedTransactions >= INVENTORY_BROADCAST_MAX)
                         {
+                            // this round is full before the selected transaction was reached: it goes back in the
+                            // peer's queue. the ancestors sent above are now known to the peer, so the next round gets further
+                            pto->setInventoryTxToSend.insert(hash);
                             break;
                         }
 

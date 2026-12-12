@@ -346,6 +346,7 @@ std::string HelpMessage(HelpMessageMode mode)
     }
     strUsage += HelpMessageOpt("-datadir=<dir>", _("Specify data directory"));
     strUsage += HelpMessageOpt("-dbcache=<n>", strprintf(_("Set database cache size in megabytes (%d to %d, default: %d)"), nMinDbCache, nMaxDbCache, nDefaultDbCache));
+    strUsage += HelpMessageOpt("-blocksolutioncache=<n>", strprintf(_("Keep up to <n> block header solutions read back from disk in memory (default: %d)"), DEFAULT_BLOCK_SOLUTION_CACHE));
     strUsage += HelpMessageOpt("-exportdir=<dir>", _("Specify directory to be used when exporting data"));
     strUsage += HelpMessageOpt("-loadblock=<file>", _("Imports blocks from external blk000??.dat file") + " " + _("on startup"));
     strUsage += HelpMessageOpt("-maxorphantx=<n>", strprintf(_("Keep at most <n> unconnectable transactions in memory (default: %u)"), DEFAULT_MAX_ORPHAN_TRANSACTIONS));
@@ -424,7 +425,6 @@ std::string HelpMessage(HelpMessageMode mode)
     strUsage += HelpMessageOpt("-defaultid=<i-address>", _("VerusID used for default change out and staking reward recipient"));
     strUsage += HelpMessageOpt("-defaultzaddr=<sapling-address>", _("sapling address to receive fraud proof rewards and if used with \"-privatechange=1\", z-change address for the sendcurrency command"));
     strUsage += HelpMessageOpt("-disablewallet", _("Do not load the wallet and disable wallet RPC calls"));
-    strUsage += HelpMessageOpt("-fastload", _("If fastload is true, the daemon will load much faster, potentially saving an hour off of load time, and it will also require up to 4GB more RAM for the same tasks"));
     strUsage += HelpMessageOpt("-keypool=<n>", strprintf(_("Set key pool size to <n> (default: %u)"), 100));
     strUsage += HelpMessageOpt("-maxtxfee=<amt>", strprintf(_("Maximum total fees (in %s) to use in a single wallet transaction; setting this too low may abort large transactions (default: %s)"),
         CURRENCY_UNIT, FormatMoney(maxTxFee)));
@@ -849,7 +849,7 @@ static bool DiscoverTimeActivatedSolutionVersion(int32_t version, std::string &e
     CActivationHeight &actHeight = CConstVerusSolutionVector::activationHeight;
     auto startIt = actHeight.timeStarts.find(version);
     if (startIt == actHeight.timeStarts.end() ||
-        CConstVerusSolutionVector::Version(chainActive.LastTip()->nSolution.nSolution()) < version)
+        chainActive.LastTip()->SolutionVersion() < version)
     {
         return true;    // height-activated only, or not switched yet
     }
@@ -869,7 +869,7 @@ static bool DiscoverTimeActivatedSolutionVersion(int32_t version, std::string &e
 
     if (chainActive.Height() > 0 &&
         chainActive[1]->nVersion == CBlock::VERUS_V2 &&
-        CConstVerusSolutionVector::Version(chainActive[1]->nSolution.nSolution()) >= version)
+        chainActive[1]->SolutionVersion() >= version)
     {
         // a chain that launched at or above this version: pin it, and every time-activated version below it, at block 1
         for (int32_t v = CActivationHeight::SOLUTION_VERUSV8; v <= version; v++)
@@ -883,7 +883,7 @@ static bool DiscoverTimeActivatedSolutionVersion(int32_t version, std::string &e
     while (lo < hi)
     {
         uint32_t mid = lo + ((hi - lo) >> 1);
-        if (CConstVerusSolutionVector::Version(chainActive[mid]->nSolution.nSolution()) >= version)
+        if (chainActive[mid]->SolutionVersion() >= version)
         {
             hi = mid;
         }
@@ -893,11 +893,11 @@ static bool DiscoverTimeActivatedSolutionVersion(int32_t version, std::string &e
         }
     }
     CBlockIndex *pSwitch = chainActive[hi];
-    if (CConstVerusSolutionVector::Version(pSwitch->nSolution.nSolution()) < version ||
-        CConstVerusSolutionVector::Version(pSwitch->pprev->nSolution.nSolution()) >= version ||
+    if (pSwitch->SolutionVersion() < version ||
+        pSwitch->pprev->SolutionVersion() >= version ||
         pSwitch->nTime < timeStart ||
         !(pSwitch->pprev->nTime < timeStart ||
-          CConstVerusSolutionVector::Version(pSwitch->pprev->nSolution.nSolution()) < CActivationHeight::SOLUTION_VERUSV7))
+          pSwitch->pprev->SolutionVersion() < CActivationHeight::SOLUTION_VERUSV7))
     {
         errorOut = strprintf("Invalid blockchain - incorrect switchover to PBaaS solution version %d", version);
         return false;
@@ -1384,8 +1384,6 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
 
     STORAGE_FEE_FACTOR = GetArg("-storagefeefactor", CCurrencyDefinition::DEFAULT_STORAGE_OUTPUT_FACTOR);
 
-    printf("\nCompression is: %s\n", CCompactSolutionVector::SetCompression(!GetBoolArg("-fastload", !CCompactSolutionVector::IsCompressionOn())) ? "on" : "off");
-
     // if we are supposed to catch stake cheaters, there must be a valid sapling parameter, we need it at
     // initialization, and this is the first time we can get it. store the Sapling address here
     extern boost::optional<libzcash::SaplingPaymentAddress> defaultSaplingDest;
@@ -1763,6 +1761,9 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
     int64_t nCoinDBCache = std::min(nTotalCache / 2, (nTotalCache / 4) + (1 << 23)); // use 25%-50% of the remainder for disk cache
     nTotalCache -= nCoinDBCache;
     nCoinCacheUsage = nTotalCache; // the rest goes to in-memory cache
+
+    blockSolutionCache.SetCapacity(std::max((int64_t)0, GetArg("-blocksolutioncache", DEFAULT_BLOCK_SOLUTION_CACHE)));
+
     LogPrintf("Cache configuration:\n");
     LogPrintf("* Max cache setting possible %.1fMiB\n", nMaxDbCache);
     LogPrintf("* Using %.1fMiB for block index database\n", nBlockTreeDBCache * (1.0 / 1024 / 1024));
@@ -2336,6 +2337,9 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
     if (!CheckDiskSpace())
         return false;
 
+    if (!strErrors.str().empty())
+        return InitError(strErrors.str());
+
     threadGroup.create_thread(boost::bind(&ThreadImport, vImportFiles));
 
     // Wait for genesis block to be processed
@@ -2355,9 +2359,6 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
     }
 
     // ********************************************************* Step 11: start node
-
-    if (!strErrors.str().empty())
-        return InitError(strErrors.str());
 
     //// debug print
     {

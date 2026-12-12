@@ -13,6 +13,7 @@
 #include "streams.h"
 #include <univalue.h>
 #include <map>
+#include <algorithm>
 
 class CPBaaSBlockHeader;
 
@@ -743,16 +744,14 @@ class CVerusSolutionVector
         }
 };
 
-// Simple RLE compression for solutions to reduce memory footprint of active chain
+// the solution held by a block index entry. an entry in the block index holds only the solution's leading descriptor
+// bytes, the prefix; a CBlockIndex built from a header and not yet in the index holds the whole solution
 class CCompactSolutionVector
 {
     private:
-        static bool useCompression;
-        std::vector<std::pair<uint16_t,uint16_t>>  ofsAndRepeat;
-
-        enum Constants {
-            MIN_RLE_LEN = 6
-        };
+        // true when vch holds only the prefix. the whole solution is then in the fixed map of pending and recent
+        // solutions, or in the block index database and, for a block with data, in its block file
+        bool prefixOnly = false;
 
     public:
         std::vector<unsigned char> vch;
@@ -765,54 +764,7 @@ class CCompactSolutionVector
                 return;
             }
             _size = _vch.size();
-            if (!useCompression)
-            {
-                vch = _vch;
-                return;
-            }
-            std::vector<unsigned char> tVch;
-            if (!_size || _vch.size() > UINT16_MAX)
-            {
-                return;
-            }
-            tVch.reserve(_size);
-            tVch.push_back(_vch[0]);
-
-            int lastPos = 0;
-            int i = 0;
-            for (i = 1; i < _vch.size(); i++)
-            {
-                bool isSame = tVch.back() == _vch[i];
-                if (isSame && (i - lastPos) == MIN_RLE_LEN)
-                {
-                    // keep the char we will repeat, remove the rest
-                    tVch.resize(tVch.size() - (MIN_RLE_LEN - 1));
-                }
-                else if ((i - lastPos) > MIN_RLE_LEN)
-                {
-                    // if we've got a different character, close off the compression
-                    if (!isSame)
-                    {
-                        tVch.push_back(_vch[i]);
-                        ofsAndRepeat.push_back({lastPos, (i - lastPos) - 1});
-                        lastPos = i;
-                    }
-                }
-                else
-                {
-                    tVch.push_back(_vch[i]);
-                    if (!isSame)
-                    {
-                        lastPos = i;
-                    }
-                }
-            }
-            // if we left a compression open, close it
-            if ((i - lastPos) > MIN_RLE_LEN)
-            {
-                ofsAndRepeat.push_back({lastPos, ((i - lastPos) - 1)});
-            }
-            vch = tVch;
+            vch = _vch;
         }
 
         CCompactSolutionVector() : _size(0) {}
@@ -821,40 +773,58 @@ class CCompactSolutionVector
         {
             CCompactSolutionVector newVec(_vch);
             *this = newVec;
-            // LogPrint("compactsolution", "Original vector:\n%s\nnewVec:\n%s\n", HexBytes(_vch.data(), _vch.size()), HexBytes(this->nSolution().data(), this->nSolution().size()));
             return *this;
         }
 
+        // the size of the whole solution, whether or not all of it is held
         size_t size() const
         {
             return _size;
         }
 
-        std::vector<unsigned char> nSolution() const
+        bool IsWhole() const
         {
-            if (!ofsAndRepeat.size())
+            return !prefixOnly;
+        }
+
+        std::vector<unsigned char> FullSolution() const
+        {
+            assert(!prefixOnly);
+            return vch;
+        }
+
+        // the whole solution, or false when only the prefix is held. one call, so a caller never tests and then reads
+        bool WholeSolution(std::vector<unsigned char> &solution) const
+        {
+            if (prefixOnly)
+            {
+                return false;
+            }
+            solution = vch;
+            return true;
+        }
+
+        // the descriptor bytes, which are all the version and MMR root readers use; the same bytes whole or not
+        std::vector<unsigned char> Prefix() const
+        {
+            if (prefixOnly || vch.size() <= sizeof(CPBaaSSolutionDescriptor))
             {
                 return vch;
             }
-            std::vector<unsigned char> tVch;
-            tVch.reserve(_size);
-            tVch.insert(tVch.begin(), vch.begin(), vch.end());
-            for (int i = 0; i < ofsAndRepeat.size(); i++)
+            return std::vector<unsigned char>(vch.begin(), vch.begin() + sizeof(CPBaaSSolutionDescriptor));
+        }
+
+        // keep only the prefix; size() still reports the whole solution's size. called once, before the entry
+        // owning this object is visible to any other thread, by a caller that has put the whole solution in
+        // the fixed map or read it from the block index database
+        void KeepPrefixOnly()
+        {
+            if (prefixOnly || _size <= sizeof(CPBaaSSolutionDescriptor))
             {
-                tVch.insert(tVch.begin() + (int)(ofsAndRepeat[i].first), ofsAndRepeat[i].second, tVch[ofsAndRepeat[i].first]);
+                return;
             }
-            return tVch;
-        }
-
-        static bool IsCompressionOn()
-        {
-            return useCompression;
-        }
-
-        static bool SetCompression(bool setOn)
-        {
-            useCompression = setOn;
-            return useCompression;
+            vch = Prefix();
+            prefixOnly = true;
         }
 };
 

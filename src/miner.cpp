@@ -2119,7 +2119,6 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
 
     // Collect memory pool transactions into the block
     CAmount nFees = 0;
-    CAmount takenFees = 0;
 
     bool isVerusActive = IsVerusActive();
     CCurrencyDefinition &thisChain = ConnectedChains.ThisChain();
@@ -2194,7 +2193,7 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
             int32_t ruleVersion = CConstVerusSolutionVector::activationHeight.RuleVersion(nHeight,
                                                                                          pblock->nTime,
                                                                                          pTip->nTime,
-                                                                                         CConstVerusSolutionVector::Version(pTip->nSolution.nSolution()));
+                                                                                         pTip->SolutionVersion());
             bool versionRaised = false;
             for (auto &oneStart : CConstVerusSolutionVector::activationHeight.timeStarts)
             {
@@ -2268,7 +2267,7 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                                 // add the spends with the cheat
                                 if (cb.vout[i].nValue > 0)
                                 {
-                                    tb.AddTransparentInput(COutPoint(cbHash,i), cb.vout[0].scriptPubKey, cb.vout[0].nValue);
+                                    tb.AddTransparentInput(COutPoint(cbHash,i), cb.vout[i].scriptPubKey, cb.vout[i].nValue);
                                     hasInput = true;
                                 }
                             }
@@ -2755,7 +2754,10 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
             CTransaction stakeTx(txStaked);
             CStakeParams p;
 
-            if (stakeValid && ValidateStakeTransaction(stakeTx, p, false))
+            // the template stands on this stake only if the stake validates and its guarded output is built
+            bool stakeSigned = stakeValid;
+            stakeValid = false;
+            if (stakeSigned && ValidateStakeTransaction(stakeTx, p, false))
             {
                 if (p.Version() < p.VERSION_EXTENDED_STAKE && !p.pk.IsValid())
                 {
@@ -2924,6 +2926,7 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
         std::set<uint160> newIDRegistrations;
         std::set<uint160> currencyDefinitions;
         std::map<uint160, std::pair<int32_t, int32_t>> exportTransferCount;
+        int64_t importTransferCount = 0;
         std::map<uint160, int32_t> currencyExportTransferCount;
         std::map<uint160, int32_t> identityExportTransferCount;
 
@@ -3242,7 +3245,10 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
             CReserveTransactionDescriptor rtxd;
             bool isReserve = mempool.IsKnownReserveTransaction(hash, rtxd);
 
-            nTxFees = view.GetValueIn(chainActive.LastTip()->GetHeight(),&interest,tx,chainActive.LastTip()->nTime) - tx.GetValueOut();
+            // the native fee block connection will count for this transaction: the descriptor's when it is valid
+            nTxFees = isReserve && rtxd.IsValid() ?
+                        rtxd.NativeFees() :
+                        view.GetValueIn(chainActive.LastTip()->GetHeight(),&interest,tx,chainActive.LastTip()->nTime) - tx.GetValueOut();
 
             nTxSigOps += GetP2SHSigOpCount(tx, view);
             if (nBlockSigOps + nTxSigOps >= MAX_BLOCK_SIGOPS-1)
@@ -3418,6 +3424,27 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                                 case EVAL_CROSSCHAIN_IMPORT:
                                 {
                                     isImport = true;
+
+                                    // an import that would take the block past its reserve transfer limit waits for the next block
+                                    CCrossChainImport cci, sysCCI;
+                                    CCrossChainExport importExport;
+                                    int32_t sysCCIOut, notarizationOut, evidenceOutStart, evidenceOutEnd;
+                                    CPBaaSNotarization importNotarization;
+                                    std::vector<CReserveTransfer> importedTransfers;
+                                    if (p.vData.size() &&
+                                        (cci = CCrossChainImport(p.vData[0])).IsValid() &&
+                                        !cci.IsSourceSystemImport() &&
+                                        cci.GetImportInfo(tx, nHeight, j, importExport, sysCCI, sysCCIOut, importNotarization, notarizationOut, evidenceOutStart, evidenceOutEnd, importedTransfers))
+                                    {
+                                        if ((importTransferCount + (int64_t)importedTransfers.size()) > ConnectedChains.ThisChain().MaxAllImportTransfersPerBlock())
+                                        {
+                                            disqualified = true;
+                                        }
+                                        else
+                                        {
+                                            importTransferCount += importedTransfers.size();
+                                        }
+                                    }
                                     break;
                                 }
 
@@ -3795,6 +3822,9 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
 
         CAmount rewardTotal = blockSubsidy + rewardFees;
 
+        // VRSC fees taken from the pool that no coinbase output is paid
+        CAmount verusFeeUnpaid = 0;
+
         // now that we have the total reward, update the coinbase outputs
         if (isStake)
         {
@@ -3808,6 +3838,10 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                 std::vector<CTxDestination> outDests = stakeP.vKeys;
                 CTokenOutput to = CTokenOutput(VERUS_CHAINID, verusFees);
                 coinbaseTx.vout.insert(coinbaseTx.vout.end() - 1, CTxOut(0, MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT, stakeP.vKeys, stakeP.m, &to))));
+            }
+            else if (!IsVerusActive() && verusFees)
+            {
+                verusFeeUnpaid = verusFees;
             }
         }
         else
@@ -3838,7 +3872,9 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                         verusFee = verusFeeLeft;
                     }
                     CTxDestination minerDestination;
-                    if (verusFee >= CFeePool::MIN_SHARE_SIZE && ExtractDestination(coinbaseTx.vout[cbOutIdx].scriptPubKey, minerDestination))
+                    if (verusFee >= CFeePool::MIN_SHARE_SIZE && ExtractDestination(coinbaseTx.vout[cbOutIdx].scriptPubKey, minerDestination) &&
+                        minerDestination.which() != COptCCParams::ADDRTYPE_INVALID &&
+                        minerDestination.which() != COptCCParams::ADDRTYPE_SH)
                     {
                         CTokenOutput to = CTokenOutput(VERUS_CHAINID, verusFee);
                         coinbaseTx.vout[cbOutIdx].scriptPubKey = MakeMofNCCScript(CConditionObj<CTokenOutput>(EVAL_RESERVE_OUTPUT,
@@ -3846,12 +3882,24 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                                                                                   1,
                                                                                   &to));
                     }
+                    else
+                    {
+                        // a share too small to pay, or one whose output has no extractable destination, is not paid
+                        verusFeeUnpaid += verusFee;
+                    }
                     verusFeeLeft -= verusFee;
                 }
 
                 // we had to wait to update this here to ensure it represented a correct distribution ratio
                 coinbaseTx.vout[cbOutIdx].nValue = amount;
             }
+        }
+
+        // VRSC fees that were not paid stay in the fee pool, which is the last output, and are fees of later blocks
+        if (verusFeeUnpaid && feePool.IsValid() && !isPBaaSBlock1)
+        {
+            feePool.reserveValues.valueMap[VERUS_CHAINID] += verusFeeUnpaid;
+            coinbaseTx.vout.back().scriptPubKey = MakeMofNCCScript(CConditionObj<CFeePool>(EVAL_FEE_POOL,{pkCC.GetID()},1,&feePool));
         }
 
         nLastBlockTx = nBlockTx;
@@ -4108,6 +4156,13 @@ int32_t komodo_longestchain();
 // wait for peers to connect
 void waitForPeers(const CChainParams &chainparams)
 {
+    // a bootstrap or reindex is supplying blocks: building on the partial chain can outrun the reorganization limit
+    while (fImporting || fReindex)
+    {
+        MilliSleep(1000);
+        boost::this_thread::interruption_point();
+    }
+
     if (chainparams.MiningRequiresPeers())
     {
         bool fvNodesEmpty;
@@ -4516,6 +4571,14 @@ void static BitcoinMiner_noeq()
                 pblock = &pblocktemplate->block;
             }
 
+            // CreateNewBlock builds on the tip it reads under cs_main. when a block has connected since this loop read
+            // the tip, start over, so the header's prior MMR root and the block offered to the root chain match the
+            // block's own parent
+            if (pblock->hashPrevBlock != pindexPrev->GetBlockHash())
+            {
+                continue;
+            }
+
             uint32_t savebits;
             savebits = pblock->nBits;
 
@@ -4565,10 +4628,12 @@ void static BitcoinMiner_noeq()
                             params = RPCCallRoot("addmergedblock", params);
                             error = find_value(params, "error");
                             params = find_value(params, "result");
-                        } catch (std::exception e)
+                        } catch (const std::exception &e)
                         {
-                            LogPrintf("Failed to connect to %s chain\n", ConnectedChains.FirstNotaryChain().chainDefinition.name.c_str());
-                            params = UniValue(e.what());
+                            error = UniValue(e.what());
+                            params = UniValue();    // the request array holds the block and the RPC credentials; it must not reach the message below
+                            LogPrintf("Failed to connect to %s chain, error: %s\n", ConnectedChains.FirstNotaryChain().chainDefinition.name.c_str(),
+                                                                                    e.what());
                         }
                         uint32_t nextBlockTime;
                         if (error.isNull() &&
@@ -4586,8 +4651,12 @@ void static BitcoinMiner_noeq()
 
                     if (mergeMining && !(params.isNull() && error.isNull()))
                     {
-                        printf("Lost connection to merge mining chain %s. Will attempt to retry. Restart mining to switch to solo\n", ConnectedChains.GetFriendlyCurrencyName(ConnectedChains.FirstNotaryChain().GetID()).c_str());
-                        LogPrintf("Lost connection to merge mining chain %s. Will attempt to retry. Restart mining to switch to solo\n", ConnectedChains.GetFriendlyCurrencyName(ConnectedChains.FirstNotaryChain().GetID()).c_str());
+                        printf("Error %s from RPC to merge mining chain %s. Will attempt to retry. Restart mining to switch to solo\n",
+                                                !error.isNull() ? error.write().c_str() : (params.isNull() ? "UNKNOWN" : params.write().c_str()),
+                                                ConnectedChains.GetFriendlyCurrencyName(ConnectedChains.FirstNotaryChain().GetID()).c_str());
+                        LogPrintf("Error %s from RPC to merge mining chain %s. Will attempt to retry. Restart mining to switch to solo\n",
+                                                !error.isNull() ? error.write().c_str() : (params.isNull() ? "UNKNOWN" : params.write().c_str()),
+                                                ConnectedChains.GetFriendlyCurrencyName(ConnectedChains.FirstNotaryChain().GetID()).c_str());
                         for (int loop = 0; loop < 15; loop++)
                         {
                             sleep(1);

@@ -265,6 +265,5 @@ bool ServerTransactionSignatureChecker::VerifySignature(const std::vector<unsign
  */
 int ServerTransactionSignatureChecker::CheckEvalCondition(const CC *cond, int fulfilled) const
 {
-    //fprintf(stderr,"call RunCCeval from ServerTransactionSignatureChecker::CheckEvalCondition\n");
-    return RunCCEval(cond, *txTo, nIn, fulfilled != 0);
+    return RunCCEval(cond, *txTo, nIn, fulfilled != 0, pSpentScript);
 }

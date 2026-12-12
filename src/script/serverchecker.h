@@ -27,6 +27,10 @@ public:
     bool CanValidateIDs() const { return true; }
 
     void SetExcludePublishedSigners(bool exclude) { excludePublishedSigners = exclude; }
+
+    const CScript *pSpentScript = nullptr; // script of the output being spent for evaluation
+    void SetSpentScript(const CScript *script) { pSpentScript = script; }
+
     bool IsExcludedSigner(uint8_t evalCode, const CTxDestination &dest) const;
 
     bool VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& vchPubKey, const uint256& sighash) const;

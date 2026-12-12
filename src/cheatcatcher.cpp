@@ -47,6 +47,7 @@ bool GetStakeParams(const CTransaction &stakeTx, CStakeParams &stakeParams);
 
 bool CCheatList::IsHeightOrGreaterInList(uint32_t height)
 {
+    LOCK(cs_cheat);
     auto range = orderedCheatCandidates.equal_range(height);
     //printf("IsHeightOrGreaterInList: %s\n", range.second == orderedCheatCandidates.end() ? "false" : "true");
     return (range.first != orderedCheatCandidates.end() || range.second != orderedCheatCandidates.end());

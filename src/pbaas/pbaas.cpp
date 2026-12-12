@@ -96,7 +96,7 @@ uint256 GetChainObjectHash(const CBaseChainObject &bo)
 
 CCrossChainExport GetExportToSpend(const CTransaction &spendingTx, uint32_t nIn, CTransaction &sourceTx, uint32_t &height, COptCCParams &p)
 {
-    // if not fulfilled, ensure that no part of the primary identity is modified
+    // read the transaction and output that input nIn of spendingTx spends
     CCrossChainExport oldExport;
     uint256 blkHash;
     if (myGetTransaction(spendingTx.vin[nIn].prevout.hash, sourceTx, blkHash))
@@ -126,7 +126,7 @@ CCrossChainExport GetExportToSpend(const CTransaction &spendingTx, uint32_t nIn,
 
 CCrossChainImport GetImportToSpend(const CTransaction &spendingTx, uint32_t nIn, CTransaction &sourceTx, uint32_t &height, COptCCParams &p)
 {
-    // if not fulfilled, ensure that no part of the primary identity is modified
+    // read the transaction and output that input nIn of spendingTx spends
     CCrossChainImport oldImport;
     uint256 blkHash;
     if (myGetTransaction(spendingTx.vin[nIn].prevout.hash, sourceTx, blkHash))
@@ -383,7 +383,10 @@ bool ImportHasAdequateFees(const CTransaction &tx,
         CAmount nextLegFeeEquiv = 0;
         CCurrencyValueMap nextLegConversionMap;
         CCurrencyDefinition nextLegCurrency;
-        if (importingToDef.IsFractional() && oneTransfer.HasNextLeg() && oneTransfer.destination.gatewayID != ASSETCHAINS_CHAINID)
+        // a next leg's fee is priced only through a fractional importer. through any other importer, a registration with
+        // a leg is made on this chain when the leg is paid out here, and the transfer's own fee is what covers it
+        bool nextLegPriced = importingToDef.IsFractional() && oneTransfer.HasNextLeg() && oneTransfer.destination.gatewayID != ASSETCHAINS_CHAINID;
+        if (nextLegPriced)
         {
             nextLegConversionMap = cci.GetBestPriorConversions(tx, outNum, importingToDef.GetID(), oneTransfer.destination.gatewayID, startingState, state, height, minHeight, maxHeight);
             nextLegFeeEquiv = CCurrencyState::ReserveToNativeRaw(oneTransfer.destination.fees, nextLegConversionMap.valueMap[oneTransfer.feeCurrencyID]);
@@ -426,9 +429,7 @@ bool ImportHasAdequateFees(const CTransaction &tx,
 
         if (oneTransfer.IsIdentityExport())
         {
-            if ((oneTransfer.HasNextLeg() && oneTransfer.destination.gatewayID != ASSETCHAINS_CHAINID ?
-                    nextLegFeeEquiv :
-                    feeEquivalent) < ConnectedChains.ThisChain().IDImportFee())
+            if ((nextLegPriced ? nextLegFeeEquiv : feeEquivalent) < ConnectedChains.ThisChain().IDImportFee())
             {
                 return state.Error("Insufficient fee for identity import: " + cci.ToUniValue().write(1,2));
             }
@@ -446,26 +447,11 @@ bool ImportHasAdequateFees(const CTransaction &tx,
             // imported currencies do need to conform to type constraints in order
             // to benefit from reduced import fees. this happens on the precheck for currency definition
 
-            CAmount feeConversionRate = 0;
-
-            CChainNotarizationData cnd;
-            CCurrencyDefinition nextSys = ConnectedChains.GetCachedCurrency(exportingDef.systemID);
-            if (nextSys.IsValid() && nextSys.IsGateway() && nextSys.proofProtocol == nextSys.PROOF_ETHNOTARIZATION)
-            {
-                auto lastConfirmedNotarization = GetLastConfirmedNotarization(exportingDef.systemID, height - 1, true);
-                if (!std::get<0>(lastConfirmedNotarization) ||
-                    !std::get<2>(lastConfirmedNotarization).proofRoots.count(exportingDef.systemID))
-                {
-                    return state.Error("Cannot get notarization data for destination system of transfer: " + oneTransfer.ToUniValue().write(1,2));
-                }
-                feeConversionRate = std::get<2>(lastConfirmedNotarization).currencyState.conversionPrice.size() ?
-                                        std::get<2>(lastConfirmedNotarization).currencyState.conversionPrice[0] :
-                                        std::get<2>(lastConfirmedNotarization).proofRoots[exportingDef.systemID].gasPrice;
-            }
-
+            // a definition arriving from another system is registered on this chain unless it is already known here,
+            // whatever leg it carries, and its source prices it at this chain's import fee in the transfer's own fee.
+            // a leg that continues is priced where it is made, in CReserveTransfer::GetTxOut, and by the precheck of its output
             int64_t registrationFee = ConnectedChains.ThisChain().GetCurrencyImportFee(exportingDef.ChainOptions() & exportingDef.OPTION_NFT_TOKEN);
-            if ((oneTransfer.HasNextLeg() && oneTransfer.destination.gatewayID != ASSETCHAINS_CHAINID ? nextLegFeeEquiv : feeEquivalent) <
-                CCurrencyState::NativeGasToReserveRaw(registrationFee, feeConversionRate))
+            if (feeEquivalent < registrationFee)
             {
                 return state.Error("Insufficient fee for currency import: " + cci.ToUniValue().write(1,2));
             }
@@ -822,6 +808,27 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
                         conversionImportTx = priorImportTx;
                     }
                 }
+
+                // a cross-system import covers exactly the export it proves, whatever import precedes it
+                if (height != 1 &&
+                    cci.sourceSystemID != ASSETCHAINS_CHAINID &&
+                    ccx.IsValid() &&
+                    (cci.sourceSystemHeight != ccx.sourceHeightEnd || ccx.destCurrencyID != cci.importCurrencyID))
+                {
+                    return state.Error(strprintf("%s: import source height or currency does not match its export", __func__));
+                }
+
+                // a post block 1 launch import is the first import after its currency's definition import,
+                // from a source that is not another PBaaS chain, which is where the import builder sets the flag
+                if (height != 1 &&
+                    cci.IsInitialLaunchImport() &&
+                    !(priorImport.IsValid() &&
+                      priorImport.IsDefinitionImport() &&
+                      !(sourceSystem.IsValid() && sourceSystem.IsPBaaSChain() && cci.sourceSystemID != ASSETCHAINS_CHAINID)))
+                {
+                    return state.Error("Launch import that does not follow its currency's definition import: " + cci.ToUniValue().write(1,2));
+                }
+
                 if (!priorImport.IsValid() || priorImport.exportTxId.IsNull())
                 {
                     if (ccx.IsValid() && !ccx.IsChainDefinition() && ccx.sourceSystemID == ASSETCHAINS_CHAINID)
@@ -1082,15 +1089,6 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
                                 return state.Error(strprintf("%s: import source height or currency does not match its export", __func__));
                             }
 
-                            // if this is not first, get prior import from the same source system to this currency,
-                            // and verify that it's last height covered is just before this one
-                            CCurrencyDefinition importingCurrency = ConnectedChains.GetCachedCurrency(ccx.destCurrencyID);
-
-                            CValidationState validState;
-                            int32_t priorOutputNum = 0;
-                            uint256 priorTxBlockHash;
-                            CTransaction priorTxFromSys;
-                            priorImport = cci.GetPriorImportFromSystem(tx, validState, &priorTxFromSys, &priorOutputNum, &priorTxBlockHash);
                             if (priorImport.IsValid())
                             {
                                 if (!(priorImport.sourceSystemHeight == 1 && priorImport.IsInitialLaunchImport()) &&
@@ -1629,6 +1627,23 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
             (ccx.exporter.AuxDestCount() == 1 && !isPayee(ccx.exporter.GetAuxDest(0))))
         {
             return state.Error("Invalid exporter destination in cross chain export");
+        }
+
+        // the output script is byte for byte the one the export builder makes for this key and export
+        // the contracts accept exactly one encoding, the builder's
+        if (!(tx.vout[outNum].scriptPubKey == MakeMofNCCScript(CConditionObj<CCrossChainExport>(EVAL_CROSSCHAIN_EXPORT, p.vKeys, 1, &ccx))))
+        {
+            return state.Error("Cross chain export output is not in the export builder's encoding");
+        }
+
+        // an export to an Ethereum protocol system pays the export key as a 20 byte key hash, the form the export
+        // builder makes for it. a definition export is made with the public key and is exempt
+        if (!ccx.IsChainDefinition() &&
+            destSystem.IsValid() &&
+            destSystem.proofProtocol == destSystem.PROOF_ETHNOTARIZATION &&
+            p.vKeys[0].which() != COptCCParams::ADDRTYPE_PKH)
+        {
+            return state.Error("Cross chain export to an Ethereum protocol system must pay the export key hash");
         }
     }
 
@@ -2416,7 +2431,7 @@ std::tuple<bool, uint32_t, CTransaction, COptCCParams> GetPriorOutputTx(const CT
 {
     std::tuple<bool, uint32_t, CTransaction, COptCCParams> retVal({false, 0, CTransaction(), COptCCParams()});
 
-    // if not fulfilled, ensure that no part of the primary identity is modified
+    // read the transaction and output that input nIn of spendingTx spends
     COptCCParams p;
     uint256 blkHash;
     if ((std::get<0>(retVal) = myGetTransaction(spendingTx.vin[nIn].prevout.hash, std::get<2>(retVal), blkHash)))
@@ -3198,7 +3213,7 @@ bool IsReserveOutputInput(const CScript &scriptSig)
 
 CReserveTransfer GetReserveTransferToSpend(const CTransaction &spendingTx, uint32_t nIn, CTransaction &sourceTx, uint32_t &height, COptCCParams &p)
 {
-    // if not fulfilled, ensure that no part of the primary identity is modified
+    // read the transaction and output that input nIn of spendingTx spends
     CReserveTransfer oldReserveTransfer;
     uint256 blkHash;
     if (myGetTransaction(spendingTx.vin[nIn].prevout.hash, sourceTx, blkHash))
@@ -3233,8 +3248,20 @@ bool ValidateReserveTransfer(struct CCcontract_info *cp, Eval* eval, const CTran
     CTransaction txToSpend;
     COptCCParams p;
 
-    // get reserve transfer to spend
-    CReserveTransfer rt = GetReserveTransferToSpend(tx, nIn, txToSpend, spendingFromHeight, p);
+    // the reserve transfer being spent: the script check that runs this evaluation holds the spent output,
+    // and any other caller loads it
+    CReserveTransfer rt;
+    if (!(eval->pSpentScript &&
+          eval->pSpentScript->IsPayToCryptoCondition(p) &&
+          p.IsValid() &&
+          p.evalCode == EVAL_RESERVE_TRANSFER &&
+          p.version >= COptCCParams::VERSION_V3 &&
+          p.vData.size() > 1 &&
+          (rt = CReserveTransfer(p.vData[0])).IsValid()))
+    {
+        p = COptCCParams();
+        rt = GetReserveTransferToSpend(tx, nIn, txToSpend, spendingFromHeight, p);
+    }
 
     if (rt.IsValid())
     {
@@ -3339,7 +3366,7 @@ CReserveDeposit GetSpendingReserveDeposit(const CTransaction &spendingTx, uint32
     CTransaction _sourceTx;
     CTransaction &sourceTx(pSourceTx ? *pSourceTx : _sourceTx);
 
-    // if not fulfilled, ensure that no part of the primary identity is modified
+    // read the transaction and output that input nIn of spendingTx spends
     CReserveDeposit oldReserveDeposit;
     uint256 blkHash;
     if (myGetTransaction(spendingTx.vin[nIn].prevout.hash, sourceTx, blkHash))
@@ -5077,6 +5104,12 @@ bool PrecheckCurrencyDefinition(const CTransaction &tx, int32_t outNum, CValidat
                     return state.Error("Identity not set for tokenized control when defining NFT token or tokenized control currency");
                 }
 
+                // every currency, including a tokenized control currency, is defined on the system its identity is homed to
+                if (newIdentity.systemID != ASSETCHAINS_CHAINID)
+                {
+                    return state.Error("A currency must be defined on the system of its identity");
+                }
+
                 if (newIdentity.parent != ASSETCHAINS_CHAINID &&
                     !isNFTMappedCurrency &&
                     !(parentCurrency.IsGateway() && parentCurrency.launchSystemID == ASSETCHAINS_CHAINID && !parentCurrency.IsNameController()))
@@ -5249,8 +5282,7 @@ bool IsValidExportCurrency(const CCurrencyDefinition &systemDest, const uint160 
         }
 
         if (BaseBridgeCurrencies(systemDest, height, false).count(exportCurrencyID) ||
-            (!IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1)) &&
-             ConnectedChains.IsValidCurrencyDefinitionImport(systemDest, ConnectedChains.ThisChain(), exportCurrency, height)))
+            ConnectedChains.IsValidCurrencyDefinitionImport(systemDest, ConnectedChains.ThisChain(), exportCurrency, height))
         {
             return true;
         }
@@ -5630,6 +5662,15 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
             {
                 return state.Error("NFT or tokenized control currency transfers must carry exactly one satoshi " + rt.ToUniValue().write(1,2));
             }
+            // a public key auxiliary destination must hold a key
+            for (int i = 0; i < rt.destination.AuxDestCount(); i++)
+            {
+                CTransferDestination oneAux = rt.destination.GetAuxDest(i);
+                if (oneAux.TypeNoFlags() == CTransferDestination::DEST_PK && !CPubKey(oneAux.destination).IsValid())
+                {
+                    return state.Error("Invalid public key in auxiliary destination of reserve transfer " + rt.ToUniValue().write(1,2));
+                }
+            }
         }
 
         // ensure that prohibited disgorgement happens within the allowed window and is properly signed by the adjusting ID
@@ -5777,6 +5818,18 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
                 importCurrencyDef = currenciesAndNotarizations[importCurrencyID].first;
                 if (importCurrencyDef.IsValid())
                 {
+                    // a definition carried on this transaction, and the notarization whose state is used below, are used
+                    // only once their own outputs have passed their prechecks, so both come before the transfers that
+                    // depend on them. each must be the one found for the currency, so a later copy is not used unchecked
+                    auto checkedDefIt = PrecheckTxContext().definitionsChecked.find(importCurrencyID);
+                    auto checkedNotIt = PrecheckTxContext().notarizationsChecked.find(importCurrencyID);
+                    if (checkedDefIt == PrecheckTxContext().definitionsChecked.end() ||
+                        checkedDefIt->second != ::AsVector(importCurrencyDef) ||
+                        checkedNotIt == PrecheckTxContext().notarizationsChecked.end() ||
+                        checkedNotIt->second != ::AsVector(currenciesAndNotarizations[importCurrencyID].second))
+                    {
+                        return state.Error("Currency definition and notarization must precede the reserve transfers that depend on them " + rt.ToUniValue().write(1,2));
+                    }
                     importState = currenciesAndNotarizations[importCurrencyID].second.currencyState;
                     systemDestID = importCurrencyDef.systemID;
                     if (systemDestID.IsNull())
@@ -5786,6 +5839,12 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
                     if (currenciesAndNotarizations.count(systemDestID))
                     {
                         systemDest = currenciesAndNotarizations[systemDestID].first;
+                        auto checkedSysIt = PrecheckTxContext().definitionsChecked.find(systemDestID);
+                        if (systemDest.IsValid() &&
+                            (checkedSysIt == PrecheckTxContext().definitionsChecked.end() || checkedSysIt->second != ::AsVector(systemDest)))
+                        {
+                            return state.Error("System definition must precede the reserve transfers that depend on it " + rt.ToUniValue().write(1,2));
+                        }
                     }
                     for (auto &oneVEID : importCurrencyDef.currencies)
                     {
@@ -6438,6 +6497,11 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
             {
                 int destType = rt.destination.TypeNoFlags();
                 CTxDestination dest = TransferDestinationToDestination(rt.destination);
+
+                // from the second window a script hash is not a transfer destination: an import can pay it native coin
+                // only, and a token payout to it has no output
+                bool scriptHashDestOk = !isAfterSecondCleanupWindowStart;
+
                 if (destType == rt.destination.DEST_ETH)
                 {
                     uint160 ethDest;
@@ -6454,14 +6518,16 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
                         return state.Error("Invalid Ethereum transfer destination");
                     }
                 }
-                else if (dest.which() != COptCCParams::ADDRTYPE_ID && dest.which() != COptCCParams::ADDRTYPE_PKH && dest.which() != COptCCParams::ADDRTYPE_SH)
+                else if (dest.which() != COptCCParams::ADDRTYPE_ID &&
+                         dest.which() != COptCCParams::ADDRTYPE_PKH &&
+                         !(scriptHashDestOk && dest.which() == COptCCParams::ADDRTYPE_SH))
                 {
                     if (rt.destination.TypeNoFlags() != rt.destination.DEST_RAW)
                     {
                         return state.Error("Invalid transfer destination");
                     }
                     dest = GetCompatibleAuxDestination(rt.destination, (CCurrencyDefinition::EProofProtocol)systemDest.proofProtocol);
-                    if (dest.which() != COptCCParams::ADDRTYPE_ID && dest.which() != COptCCParams::ADDRTYPE_PKH && dest.which() != COptCCParams::ADDRTYPE_SH)
+                    if (dest.which() != COptCCParams::ADDRTYPE_ID && dest.which() != COptCCParams::ADDRTYPE_PKH && !(scriptHashDestOk && dest.which() == COptCCParams::ADDRTYPE_SH))
                     {
                         return state.Error("Transfer destination requires fallback destination compatible with Verus or Ethereum address formats");
                     }
@@ -7999,7 +8065,7 @@ bool CConnectedChains::ConfigureEthBridge(bool callToCheck)
 
 int CConnectedChains::GetThisChainPort() const
 {
-    int port;
+    int port = 0;
     string host;
     for (auto node : defaultPeerNodes)
     {
@@ -8868,6 +8934,82 @@ bool CConnectedChains::GetUnspentByIndex(const uint160 &indexID, std::vector<std
     return true;
 }
 
+// the reserve deposits one import spends. for each currency in toSelect: the largest deposits holding it until
+// mustCover is met and at least one is taken, then up to maxExtra more, so a currency's deposits are still gathered
+// into its change, a bounded number per import. anyone can create a reserve deposit for any currency and every export
+// adds one, so an import that spends every deposit it finds can be grown past the transaction size limit.
+// returns true when no deposit holding a selected currency was left out
+static const int MAX_IMPORT_DEPOSIT_SWEEP = 64;
+static bool SelectImportDeposits(const std::vector<CInputDescriptor> &deposits,
+                                 const CCurrencyValueMap &toSelect,
+                                 const CCurrencyValueMap &mustCover,
+                                 int maxExtra,
+                                 std::vector<CInputDescriptor> &depositsToUse,
+                                 CCurrencyValueMap &totalDepositsInput)
+{
+    std::vector<CCurrencyValueMap> depositValues;
+    for (auto &oneDeposit : deposits)
+    {
+        CCurrencyValueMap oneDepositVal = oneDeposit.scriptPubKey.ReserveOutValue();
+        if (oneDeposit.nValue)
+        {
+            oneDepositVal.valueMap[ASSETCHAINS_CHAINID] = oneDeposit.nValue;
+        }
+        depositValues.push_back(oneDepositVal);
+    }
+    std::set<int> selected;
+    bool leftOut = false;
+    for (auto &oneCur : toSelect.valueMap)
+    {
+        if (!oneCur.second)
+        {
+            continue;
+        }
+        std::vector<std::pair<CAmount, int>> holders;
+        for (int i = 0; i < depositValues.size(); i++)
+        {
+            auto valIt = depositValues[i].valueMap.find(oneCur.first);
+            if (valIt != depositValues[i].valueMap.end() && valIt->second != 0)
+            {
+                holders.push_back(std::make_pair(valIt->second, i));
+            }
+        }
+        std::sort(holders.begin(), holders.end(), [](const std::pair<CAmount, int> &a, const std::pair<CAmount, int> &b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        auto coverIt = mustCover.valueMap.find(oneCur.first);
+        CAmount toCover = coverIt == mustCover.valueMap.end() ? 0 : coverIt->second;
+        bool haveOne = false;
+        int extra = 0;
+        for (auto &oneHolder : holders)
+        {
+            if (selected.count(oneHolder.second))
+            {
+                haveOne = true;
+                continue;
+            }
+            auto haveIt = totalDepositsInput.valueMap.find(oneCur.first);
+            if (haveOne && (haveIt == totalDepositsInput.valueMap.end() ? 0 : haveIt->second) >= toCover)
+            {
+                if (extra >= maxExtra)
+                {
+                    leftOut = true;
+                    break;
+                }
+                extra++;
+            }
+            haveOne = true;
+            selected.insert(oneHolder.second);
+            totalDepositsInput += depositValues[oneHolder.second];
+        }
+    }
+    for (auto i : selected)
+    {
+        depositsToUse.push_back(deposits[i]);
+    }
+    return !leftOut;
+}
+
 // given a set of provable exports to this chain from either this chain or another chain or system,
 // create a set of import transactions
 bool CConnectedChains::CreateLatestImports(const CCurrencyDefinition &sourceSystemDef,                      // transactions imported from system
@@ -9368,6 +9510,25 @@ bool CConnectedChains::CreateLatestImports(const CCurrencyDefinition &sourceSyst
             nextHeight = nHeight;
         }
 
+        // a next leg to an Ethereum-protocol gateway is priced at that gateway's confirmed gas price, which the output
+        // builder reads as of its height when the chain is past it and as of the tip otherwise, while the checks build at
+        // the connecting height: an export that carries such a leg is imported at the tip, so both read the same root
+        if (nextHeight != nHeight)
+        {
+            for (auto &oneTransfer : exportTransfers)
+            {
+                if (oneTransfer.HasNextLeg())
+                {
+                    CCurrencyDefinition legSys = ConnectedChains.GetCachedCurrency(oneTransfer.destination.gatewayID);
+                    if (legSys.IsValid() && legSys.IsGateway() && legSys.proofProtocol == CCurrencyDefinition::PROOF_ETHNOTARIZATION)
+                    {
+                        nextHeight = nHeight;
+                        break;
+                    }
+                }
+            }
+        }
+
         if (ccx.IsPostlaunch() || lastNotarization.IsLaunchComplete())
         {
             lastNotarization.currencyState.SetLaunchCompleteMarker();
@@ -9758,19 +9919,14 @@ bool CConnectedChains::CreateLatestImports(const CCurrencyDefinition &sourceSyst
         {
             CCurrencyValueMap totalDepositsInput;
 
-            // find all deposits intersecting with target currencies
-            for (auto &oneDeposit : crossChainDeposits)
+            // the largest deposits holding each target currency until what the import uses is covered, and a bounded
+            // number more; if that leaves the import short, every deposit holding them, as before
+            if (!SelectImportDeposits(crossChainDeposits, gatewayDepositsUsed, gatewayDepositsUsed, MAX_IMPORT_DEPOSIT_SWEEP, depositsToUse, totalDepositsInput) &&
+                (totalDepositsInput - gatewayDepositsUsed).HasNegative())
             {
-                CCurrencyValueMap oneDepositVal = oneDeposit.scriptPubKey.ReserveOutValue();
-                if (oneDeposit.nValue)
-                {
-                    oneDepositVal.valueMap[ASSETCHAINS_CHAINID] = oneDeposit.nValue;
-                }
-                if (gatewayDepositsUsed.Intersects(oneDepositVal))
-                {
-                    totalDepositsInput += oneDepositVal;
-                    depositsToUse.push_back(oneDeposit);
-                }
+                depositsToUse.clear();
+                totalDepositsInput = CCurrencyValueMap();
+                SelectImportDeposits(crossChainDeposits, gatewayDepositsUsed, gatewayDepositsUsed, INT_MAX, depositsToUse, totalDepositsInput);
             }
 
             gatewayChange = (totalDepositsInput - gatewayDepositsUsed).CanonicalMap();
@@ -9835,21 +9991,6 @@ bool CConnectedChains::CreateLatestImports(const CCurrencyDefinition &sourceSyst
         {
             CCurrencyValueMap totalDepositsInput;
 
-            // find all deposits intersecting with target currencies
-            for (auto &oneDeposit : localDeposits)
-            {
-                CCurrencyValueMap oneDepositVal = oneDeposit.scriptPubKey.ReserveOutValue();
-                if (oneDeposit.nValue)
-                {
-                    oneDepositVal.valueMap[ASSETCHAINS_CHAINID] = oneDeposit.nValue;
-                }
-                if (newLocalDepositsRequired.Intersects(oneDepositVal))
-                {
-                    totalDepositsInput += oneDepositVal;
-                    depositsToUse.push_back(oneDeposit);
-                }
-            }
-
             CCurrencyValueMap arbitrageDeposits;
             // all currencies from arbitragetransfers are local reserve deposits
             if (arbitrageTransfersIn.size())
@@ -9860,6 +10001,19 @@ bool CConnectedChains::CreateLatestImports(const CCurrencyDefinition &sourceSyst
                     arbitrageDeposits.valueMap[ASSETCHAINS_CHAINID] = std::get<0>(arbitrageTransfersIn[0]).nValue;
                 }
             }
+
+            // the largest deposits holding each target currency until what the import spends beyond what it brings is
+            // covered, and a bounded number more; if that leaves the import short, every deposit holding them, as before
+            CCurrencyValueMap localMustCover = spentCurrencyOut - (incomingCurrency + arbitrageDeposits);
+            std::vector<CInputDescriptor> localDepositsToUse;
+            if (!SelectImportDeposits(localDeposits, newLocalDepositsRequired, localMustCover, MAX_IMPORT_DEPOSIT_SWEEP, localDepositsToUse, totalDepositsInput) &&
+                ((totalDepositsInput + incomingCurrency + arbitrageDeposits) - spentCurrencyOut).HasNegative())
+            {
+                localDepositsToUse.clear();
+                totalDepositsInput = CCurrencyValueMap();
+                SelectImportDeposits(localDeposits, newLocalDepositsRequired, localMustCover, INT_MAX, localDepositsToUse, totalDepositsInput);
+            }
+            depositsToUse.insert(depositsToUse.end(), localDepositsToUse.begin(), localDepositsToUse.end());
 
             newLocalReserveDeposits = ((totalDepositsInput + incomingCurrency + arbitrageDeposits) - spentCurrencyOut).CanonicalMap();
 

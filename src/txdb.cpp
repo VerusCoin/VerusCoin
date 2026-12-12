@@ -279,6 +279,10 @@ bool CCoinsViewDB::GetStats(CCoinsStats &stats) const {
     return true;
 }
 
+bool CBlockTreeDB::ReadBlockIndex(const uint256 &hash, CDiskBlockIndex &diskindex) {
+    return Read(make_pair(DB_BLOCK_INDEX, hash), diskindex);
+}
+
 bool CBlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockFileInfo*> >& fileInfo, int nLastFile, const std::vector<const CBlockIndex*>& blockinfo) {
     CDBBatch batch(*this);
     for (std::vector<std::pair<int, const CBlockFileInfo*> >::const_iterator it=fileInfo.begin(); it != fileInfo.end(); it++) {
@@ -286,7 +290,31 @@ bool CBlockTreeDB::WriteBatchSync(const std::vector<std::pair<int, const CBlockF
     }
     batch.Write(DB_LAST_BLOCK, nLastFile);
     for (std::vector<const CBlockIndex*>::const_iterator it=blockinfo.begin(); it != blockinfo.end(); it++) {
-        batch.Write(make_pair(DB_BLOCK_INDEX, (*it)->GetBlockHash()), CDiskBlockIndex(*it));
+        CDiskBlockIndex diskIndex(*it);
+        if (!diskIndex.nSolution.IsWhole())
+        {
+            // the entry holds only the solution's prefix. the whole solution is in the fixed map until this entry's
+            // record has been written, and in the record being replaced after that
+            std::vector<unsigned char> solution;
+            if (GetPinnedBlockSolution((*it)->GetBlockHash(), solution))
+            {
+                diskIndex.nSolution = solution;
+            }
+            else
+            {
+                CDiskBlockIndex stored;
+                if (!ReadBlockIndex((*it)->GetBlockHash(), stored) || !stored.nSolution.IsWhole())
+                {
+                    return error("%s: no stored solution for block index entry %s", __func__, (*it)->GetBlockHash().GetHex());
+                }
+                diskIndex.nSolution = stored.nSolution;
+            }
+            if (diskIndex.nSolution.size() != (*it)->nSolution.size() || diskIndex.nSolution.Prefix() != (*it)->nSolution.Prefix())
+            {
+                return error("%s: stored solution does not match block index entry %s", __func__, (*it)->GetBlockHash().GetHex());
+            }
+        }
+        batch.Write(make_pair(DB_BLOCK_INDEX, (*it)->GetBlockHash()), diskIndex);
     }
     return WriteBatch(batch, true);
 }
@@ -1623,11 +1651,9 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
         return result;
     }
 
-    // now, go through all bridges to PBaaS chains and reduce the balance of the affected currencies in the bridge
-    // in order to do so, a transaction will be made to release the amount to burn directly from the bridge to the
-    // adjustment ID for Verus, since right now, all adjustment currencies are on Verus. If adjustment currencies
-    // were on other chains, the transactions would need to be sent to that chain from the chain holding it in order
-    // to release it from the bridge deposits.
+    // now, go through the deposits this chain holds for each other PBaaS chain and reduce the affected currencies.
+    // for each chain, a transaction is made for that chain that sends to this one and releases the amount to burn
+    // from the deposits to this chain's adjustment ID
 
     std::vector<std::pair<std::pair<CUTXORef, std::vector<CNodeData>>, CCurrencyDefinition>> pbaasChains;
     GetCurrencyDefinitions(ASSETCHAINS_CHAINID,
@@ -1652,14 +1678,50 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
         CCurrencyValueMap oneChainAdjustments = allCurrenciesToAdjust.IntersectingValues(oneChainDeposits);
         CCurrencyValueMap oneChainResults = oneChainDeposits;
 
+        // a basket on the other chain with preservesupply keeps the preserved share of each reserve out of its cut, so that
+        // chain holds that much more of the reserve than the leg's fraction leaves, and the deposit behind it stays here
+        CCurrencyValueMap keptByPreserve;
+        for (auto &onePreserved : preservedSupply)
+        {
+            auto basketIt = allCurrencies.find(onePreserved.first);
+            auto cutIt = currenciesByAdjustment.find(onePreserved.first);
+            if (basketIt == allCurrencies.end() ||
+                cutIt == currenciesByAdjustment.end() ||
+                basketIt->second.first.systemID != oneChain.second.GetID() ||
+                !basketIt->second.second.IsValid() ||
+                onePreserved.second <= 0 ||
+                onePreserved.second >= basketIt->second.second.supply)
+            {
+                continue;
+            }
+            const CCoinbaseCurrencyState &basketState = basketIt->second.second;
+            CAmount preservedFraction = CCurrencyDefinition::CalculateRatioOfTwoValues(onePreserved.second, basketState.supply);
+            for (auto &oneReserve : CCurrencyValueMap(basketState.currencies, basketState.reserves).valueMap)
+            {
+                auto reserveCutIt = cutIt->second.valueMap.find(oneReserve.first);
+                if (oneReserve.first == onePreserved.first || reserveCutIt == cutIt->second.valueMap.end())
+                {
+                    continue;
+                }
+                // the balancer's cut of this reserve without and with the preserved share
+                CAmount cutBase = oneReserve.second - CCurrencyState::NativeToReserveRaw(oneReserve.second, preservedFraction);
+                CAmount fullCut = oneReserve.second - CCurrencyState::NativeToReserveRaw(oneReserve.second, SATOSHIDEN - reserveCutIt->second);
+                CAmount preservedCut = cutBase - CCurrencyState::NativeToReserveRaw(cutBase, SATOSHIDEN - reserveCutIt->second);
+                keptByPreserve.valueMap[oneReserve.first] += fullCut - preservedCut;
+            }
+        }
+
         for (auto &oneCurReduction : oneChainAdjustments.valueMap)
         {
             // create a transaction for cross-chain to disgorge the bridge amount into the adjustment address
             // for that chain
             uint32_t flags = CReserveTransfer::VALID + CReserveTransfer::PROHIBITED_DISGORGEMENT + CReserveTransfer::CROSS_SYSTEM;
-            //CAmount amountToBurn = oneChainDeposits.valueMap[oneCurReduction.first] -
-            //    CCurrencyState::NativeToReserveRaw(oneChainDeposits.valueMap[oneCurReduction.first], SATOSHIDEN - oneCurReduction.second);
+
             CAmount amountToBurn = CCurrencyState::NativeToReserveRaw(oneChainDeposits.valueMap[oneCurReduction.first], oneCurReduction.second);
+            if (keptByPreserve.valueMap.count(oneCurReduction.first))
+            {
+                amountToBurn = std::max<CAmount>(0, amountToBurn - keptByPreserve.valueMap[oneCurReduction.first]);
+            }
 
             oneChainResults.valueMap[oneCurReduction.first] -= amountToBurn;
             totalReductionsThisChain.valueMap[oneCurReduction.first] += amountToBurn;
@@ -1671,7 +1733,7 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
             cp = CCinit(&CC, EVAL_RESERVE_TRANSFER);
             CPubKey pk = CPubKey(ParseHex(CC.CChexstr));
 
-            CTransferDestination dest = DestinationToTransferDestination(adjustingDestinations[VERUS_CHAINID]);
+            CTransferDestination dest = DestinationToTransferDestination(adjustingDestinations[ASSETCHAINS_CHAINID]);
 
             CReserveTransfer rt1 = CReserveTransfer(flags,
                                                     oneCurReduction.first,
@@ -1723,6 +1785,10 @@ UniValue CBlockTreeDB::GenerateAdjustmentTransactions(const CCurrencyValueMap &c
             oneChainReport.pushKV("originalholdings", oneChainDeposits.ToUniValue());
             oneChainReport.pushKV("reducedby", (oneChainDeposits - oneChainResults).ToUniValue());
             oneChainReport.pushKV("postadjustment", oneChainResults.ToUniValue());
+            if (keptByPreserve.IntersectingValues(oneChainDeposits).valueMap.size())
+            {
+                oneChainReport.pushKV("keptforpreservedbaskets", keptByPreserve.IntersectingValues(oneChainDeposits).ToUniValue());
+            }
             oneChainReport.pushKV("txchain", EncodeDestination(CIdentityID(oneChain.second.systemID)));
             if (!transactionsUni.count(oneChain.second.systemID))
             {
@@ -2764,7 +2830,7 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
                     printf("VerusHash 2.0 block header: %s\n", diskindex.ToString().c_str());
                 }
 #endif
-                CBlockIndex* pindexNew    = insertBlockIndex(diskindex.GetBlockHash());
+                CBlockIndex* pindexNew    = insertBlockIndex(key.second);
                 pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
                 pindexNew->SetHeight(diskindex.GetHeight());
                 pindexNew->nFile          = diskindex.nFile;
@@ -2778,26 +2844,24 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
                 pindexNew->nBits          = diskindex.nBits;
                 pindexNew->nNonce         = diskindex.nNonce;
                 pindexNew->nSolution      = diskindex.nSolution;
+                pindexNew->nSolution.KeepPrefixOnly();
+                pindexNew->statusFlags    |= CBlockIndex::SOLUTION_STORED;
                 pindexNew->nStatus        = diskindex.nStatus;
                 pindexNew->nCachedBranchId = diskindex.nCachedBranchId;
                 pindexNew->nTx            = diskindex.nTx;
                 pindexNew->nSproutValue   = diskindex.nSproutValue;
                 pindexNew->nSaplingValue  = diskindex.nSaplingValue;
 
-                // Consistency checks
-                auto header = pindexNew->GetBlockHeader();
-                uint256 hash = header.GetHash();
-                if (diskindex.hashPrev.IsNull() && hash != Params().consensus.hashGenesisBlock)
+                // the record's key is the block hash. hashing every header again is left to -checkblockindex; a
+                // header read back later is always checked against its entry's hash
+                if (diskindex.hashPrev.IsNull() && key.second != Params().consensus.hashGenesisBlock)
                 {
                     return error("LoadBlockIndex(): prior block hash NULL on non-genesis block: %s\n", diskindex.ToString());
                 }
 
-                if (hash != pindexNew->GetBlockHash())
+                if (fCheckBlockIndex && diskindex.GetBlockHash() != key.second)
                 {
-                    printf("Error -- hashes don't match.\nheader.GetHash: %s\nGetBlockHash(): %s\non disk: %s\nin memory: %s\n",
-                           hash.GetHex().c_str(), pindexNew->GetBlockHash().GetHex().c_str(), diskindex.ToString().c_str(),  pindexNew->ToString().c_str());
-                    return error("LoadBlockIndex(): block header inconsistency detected: on-disk = %s, in-memory = %s",
-                                 diskindex.ToString(),  pindexNew->ToString());
+                    return error("LoadBlockIndex(): block header inconsistency detected: record %s under key %s", diskindex.ToString(), key.second.GetHex());
                 }
 
                 pcursor->Next();

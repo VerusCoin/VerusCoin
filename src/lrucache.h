@@ -67,6 +67,19 @@ public:
     LRUCache(int capacity=DEFAULT_CAPACITY, float compactionFactor=DEFAULT_COMPACT_FACTOR, bool ThreadSafe=false) :
         m_capacity(capacity), m_compactFactor(compactionFactor), m_threadSafe(ThreadSafe) {}
 
+    void SetCapacity(int capacity)
+    {
+        if (m_threadSafe)
+        {
+            LOCK(m_cacheLock);
+            m_capacity = capacity;
+        }
+        else
+        {
+            m_capacity = capacity;
+        }
+    }
+
     int count(const TKey &key)
     {
         if (m_threadSafe)

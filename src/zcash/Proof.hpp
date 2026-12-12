@@ -224,6 +224,9 @@ public:
     // such as during reindexing.
     static ProofVerifier Disabled();
 
+    // false for a context made by Disabled(), which verifies nothing
+    bool PerformsVerification() const { return perform_verification; }
+
     template <typename VerificationKey,
               typename ProcessedVerificationKey,
               typename PrimaryInput,

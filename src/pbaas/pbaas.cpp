@@ -747,6 +747,13 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
             return true;
         }
 
+        // every import but a definition import carries the post-launch flag. the import builder sets it on each
+        // import it makes and reads it on a currency's last import to tell the first import from every later one
+        if (height != 1 && !cci.IsPostLaunch())
+        {
+            return state.Error("Import without the post-launch flag: " + cci.ToUniValue().write(1,2));
+        }
+
         if (ccx.IsValid() && ccx.destSystemID != ASSETCHAINS_CHAINID && notarization.IsValid() && !notarization.IsRefunding())
         {
             return state.Error("Invalid import: " + cci.ToUniValue().write(1,2));
@@ -821,12 +828,12 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
                 // a post block 1 launch import is the first import after its currency's definition import,
                 // from a source that is not another PBaaS chain, which is where the import builder sets the flag
                 if (height != 1 &&
-                    cci.IsInitialLaunchImport() &&
-                    !(priorImport.IsValid() &&
-                      priorImport.IsDefinitionImport() &&
-                      !(sourceSystem.IsValid() && sourceSystem.IsPBaaSChain() && cci.sourceSystemID != ASSETCHAINS_CHAINID)))
+                    cci.IsInitialLaunchImport() !=
+                    (priorImport.IsValid() &&
+                     priorImport.IsDefinitionImport() &&
+                     !(sourceSystem.IsValid() && sourceSystem.IsPBaaSChain() && cci.sourceSystemID != ASSETCHAINS_CHAINID)))
                 {
-                    return state.Error("Launch import that does not follow its currency's definition import: " + cci.ToUniValue().write(1,2));
+                    return state.Error("Launch import flag does not match the import's place after its currency's definition import: " + cci.ToUniValue().write(1,2));
                 }
 
                 if (!priorImport.IsValid() || priorImport.exportTxId.IsNull())
@@ -1734,7 +1741,8 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
                     priorSysCCX.destSystemID != ccx.destSystemID ||
                     priorSysCCX.destCurrencyID != ccx.destSystemID ||
                     priorSysCCX.sourceHeightStart != ccx.sourceHeightStart ||
-                    priorSysCCX.sourceHeightEnd != ccx.sourceHeightEnd)
+                    priorSysCCX.sourceHeightEnd != ccx.sourceHeightEnd ||
+                    ccx.flags != (priorSysCCX.flags | CCrossChainExport::FLAG_SYSTEMTHREAD))
                 {
                     return state.Error("System thread export does not continue its system's export thread");
                 }
@@ -2066,6 +2074,14 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
                                       ccx.sourceHeightStart < thisDef.startBlock))
             {
                 return state.Error("Export pre-launch flag does not match the launch state of " + EncodeDestination(CIdentityID(ccx.destCurrencyID)));
+            }
+            // a primary export that is not a definition carries one of the three flag words the export builder
+            // writes: pre-launch, pre-launch with clear launch, or post-launch. the import builder sets the launch
+            // complete marker from post-launch, and the finalization that lists an export for import goes by it
+            if (ccx.IsPostlaunch() == ccx.IsPrelaunch() ||
+                (ccx.flags & ~(CCrossChainExport::FLAG_PRELAUNCH | CCrossChainExport::FLAG_CLEARLAUNCH | CCrossChainExport::FLAG_POSTLAUNCH)))
+            {
+                return state.Error("Export flags are not those of a pre-launch, launch or post-launch export");
             }
         }
 
@@ -5031,6 +5047,17 @@ bool PrecheckCurrencyDefinition(const CTransaction &tx, int32_t outNum, CValidat
                         !pbn.currencyState.IsPrelaunch()))
                     {
                         return state.Error("New currency definition must have valid notarization state on output");
+                    }
+                    // a currency that starts in pre-launch is defined with nothing of its launch decided: its definition
+                    // notarization carries the definition, pre-launch and same chain flags and no other, and its state
+                    // the pre-launch flag, with the fractional flag for a fractional currency. every notarization of
+                    // the launch derives its flags from these
+                    if (!newCurrency.IsGateway() &&
+                        newCurrency.GetID() != ASSETCHAINS_CHAINID &&
+                        (pbn.flags != (CPBaaSNotarization::FLAG_DEFINITION_NOTARIZATION | CPBaaSNotarization::FLAG_PRE_LAUNCH | CPBaaSNotarization::FLAG_SAME_CHAIN) ||
+                         pbn.currencyState.flags != (CCurrencyState::FLAG_PRELAUNCH | (newCurrency.IsFractional() ? CCurrencyState::FLAG_FRACTIONAL : 0))))
+                    {
+                        return state.Error("New currency definition must have a notarization with only the definition, pre-launch and same chain flags");
                     }
                 }
 

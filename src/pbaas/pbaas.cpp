@@ -5076,6 +5076,21 @@ bool PrecheckCurrencyDefinition(const CTransaction &tx, int32_t outNum, CValidat
                     {
                         return state.Error("New currency definition must have a notarization with only the definition, pre-launch and same chain flags");
                     }
+                    // nothing precedes the definition notarization of a currency that starts in pre-launch and nothing
+                    // is proven by it: it names no prior notarization and carries no proof root, no state of another
+                    // currency and no proposer. every notarization of the launch is derived from it and copies these
+                    // fields. its nodes are the definer's
+                    if (!newCurrency.IsGateway() &&
+                        newCurrency.GetID() != ASSETCHAINS_CHAINID &&
+                        (!pbn.prevNotarization.hash.IsNull() ||
+                         pbn.prevHeight ||
+                         !pbn.hashPrevCrossNotarization.IsNull() ||
+                         pbn.proofRoots.size() ||
+                         pbn.currencyStates.size() ||
+                         ::AsVector(pbn.proposer) != ::AsVector(CTransferDestination())))
+                    {
+                        return state.Error("New currency definition must have a notarization with no prior, proof root, other currency state or proposer");
+                    }
                 }
 
                 // ensure that either the required definitions are on this transaction, such as a PBaaS chain and its converter or mapped currencies

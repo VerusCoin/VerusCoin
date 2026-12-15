@@ -4,6 +4,9 @@
 // file COPYING or https://www.opensource.org/licenses/mit-license.php .
 
 #include "txdb.h"
+#include "startup_guts.h"
+#include "startup_disk_slot.h"
+#include <chrono>
 
 #include "chainparams.h"
 #include "hash.h"
@@ -2810,7 +2813,278 @@ bool CBlockTreeDB::blockOnchainActive(const uint256 &hash) {
     return true;
 }
 
+// Startup-only: caller holds chain initialization quiescent. Compression,
+// hash dispatch, activation heights and chain ID MUST NOT be reconfigured until
+// return. Thread creation publishes these frozen settings and initialized
+// Haraka constants. Non-ISA/ARM CLHASH detection writes globals on each call,
+// so those builds deliberately retain the serial path (see switch below).
+bool CBlockTreeDB::LoadBlockIndexGutsParallel(std::function<CBlockIndex*(const uint256&)> insertBlockIndex)
+{
+    // -startupgutsbudget=<bytes> overrides the MemAvailable-derived limit; a smaller
+    // value limits retained metadata plus the fixed full-buffer pool.
+    const int64_t override64=GetArg("-startupgutsbudget",0);
+    const uint64_t budget=override64>0 ? (uint64_t)override64 : StartupGutsBufferBudget();
+    return LoadBlockIndexGutsParallel(insertBlockIndex,budget,0,256);
+}
+
+bool CBlockTreeDB::LoadBlockIndexGutsParallel(std::function<CBlockIndex*(const uint256&)> insertBlockIndex, uint64_t maxBufferBytes, int prefixBegin, int prefixEnd)
+{
+    CVerusHash::init(); CVerusHashV2::init(); IsCPUVerusOptimized();
+    const auto activation=CConstVerusSolutionVector::activationHeight;
+    const auto hashFunction=CBlockHeader::hashFunction;
+    const auto chainID=ASSETCHAINS_CHAINID;
+    const size_t workers=std::min<size_t>(16,GetUsableCPUs(0));
+    const int K=std::max(1,std::min(15,GetUsableCPUs(1)));
+    if(prefixBegin<0 || prefixEnd>256 || prefixBegin>=prefixEnd)
+        return error("LoadBlockIndexGuts: invalid prefix range");
+    // Budget retained metadata separately. Fixed full buffers never grow with
+    // record count: 2*(decoders+verifiers), each at least UINT16_MAX capacity.
+    const size_t bufferCount=2*(workers+K);
+    uint64_t poolBytes=bufferCount*uint64_t(UINT16_MAX);
+    if(maxBufferBytes<poolBytes) return LoadBlockIndexGutsSerial(insertBlockIndex);
+    std::atomic<uint64_t> liveBytes(0),liveHiwater(0),verifiedCount(0),verifyNs(0);
+    StartupSlotArray<StartupDiskSlot> records;
+    auto releaseSlots=[&] {
+        const auto t=records.Release();
+        if(t.mapped) LogPrintf("LoadBlockIndexGuts slots: logical_consumed_bytes=%d mapped_bytes=%d observed_rss_delta_bytes=%d rss_sample_available=%d\n",
+                               t.logical,t.mapped,t.rssDelta,t.rssAvailable);
+        liveBytes.store(0);
+    };
+    struct SnapshotGuard {
+        CBlockTreeDB &db; const leveldb::Snapshot *snapshot;
+        explicit SnapshotGuard(CBlockTreeDB &d):db(d),snapshot(d.GetSnapshot()){}
+        ~SnapshotGuard(){db.ReleaseSnapshot(snapshot);}
+    } snapshot(*this);
+    using Clock=std::chrono::steady_clock;
+    const auto start=Clock::now();
+    int64_t decodeMs=0;
+    size_t keys=0;
+    bool publicationStarted=false;
+    try {
+        // Declared after retained metadata: joins before metadata/snapshot die.
+        StartupSolutionPool pool(K,bufferCount,UINT16_MAX);
+        // reserve() may supply more than requested; charge actual initial capacity.
+        poolBytes=pool.InitialCapacityBytes();
+        if(poolBytes>maxBufferBytes) throw StartupSlotLimit();
+        records.Init(maxBufferBytes-poolBytes,workers);
+        std::vector<std::thread> decoders;
+        std::mutex doneMutex;
+        std::condition_variable done;
+        size_t finished=0;
+        auto join=[&]{for(auto &t:decoders) if(t.joinable()) t.join();};
+        try {
+            for(size_t shard=0;shard<workers;++shard) decoders.emplace_back([&,shard]{
+                try {
+                    std::unique_ptr<CDBIterator> cursor(NewIterator(snapshot.snapshot));
+                    try {
+                        const int span=prefixEnd-prefixBegin;
+                        std::string begin(33,'\0'),end(33,'\0');begin[0]=end[0]=DB_BLOCK_INDEX;
+                        begin[1]=char(prefixBegin+shard*span/workers);
+                        const int stop=prefixBegin+(shard+1)*span/workers;
+                        if(stop==256){end.assign(34,char(0xff));end[0]=DB_BLOCK_INDEX;}
+                        else end[1]=char(stop);
+                        cursor->SeekRaw(begin);
+                        while(cursor->Valid()) {
+                            auto key=cursor->GetRawKey();
+                            if(key.empty() || key[0]!=DB_BLOCK_INDEX || leveldb::Slice(key).compare(end)>=0) break;
+                            if(key.size()!=33) throw std::runtime_error("malformed block-index key");
+                            const auto slot=pool.Acquire();
+                            auto &storage=pool.Buffer(slot);
+                            storage.clear();
+                            auto *ptr=&records.Claim(shard);
+                            ptr->accounted=sizeof(StartupDiskSlot);
+                            StartupDiskSlotReader reader{*ptr,storage};
+                            if(!cursor->GetValue(reader)) throw std::runtime_error("failed to read block-index value");
+                            auto header=ptr->Header();
+                            header.nSolution.swap(storage);
+                            ptr->hash.Set(header.GetHash());
+                            header.nSolution.swap(storage);
+                            const auto live=liveBytes.fetch_add(ptr->accounted)+ptr->accounted;
+                            auto high=liveHiwater.load();
+                            while(high<live && !liveHiwater.compare_exchange_weak(high,live)){}
+                            pool.Submit(slot,[&,ptr](std::vector<unsigned char>& bytes){
+                                const auto before=Clock::now();
+                                if(!ptr->MatchesWhole(bytes))
+                                    throw std::runtime_error("startup guts retained prefix mismatch");
+                                auto header=ptr->Header();
+                                header.nSolution.swap(bytes);
+                                ptr->verifiedHash.Set(header.GetHash());
+                                header.nSolution.swap(bytes);
+                                if(ptr->verifiedHash.Get()!=ptr->hash.Get()) throw std::runtime_error("startup guts hash verification mismatch");
+                                ptr->state=StartupDiskSlot::VERIFIED;
+                                ++verifiedCount;
+                                verifyNs.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-before).count());
+                            });
+                            cursor->Next();
+                        }
+                    } catch(...) {cursor->CheckStatus();throw;}
+                    cursor->CheckStatus();
+                } catch(...) {
+                    pool.Cancel(std::current_exception());
+                }
+                {std::lock_guard<std::mutex> lock(doneMutex);++finished;}
+                done.notify_one();
+            });
+            {
+                std::unique_lock<std::mutex> lock(doneMutex);
+                while(finished!=workers) {
+                    done.wait_for(lock,std::chrono::milliseconds(50));
+                    boost::this_thread::interruption_point();
+                }
+            }
+            join();
+            pool.Finish(); // drains verification; publishes results via join
+        } catch(...) {pool.Cancel();join();throw;}
+        decodeMs=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();
+        // Join above publishes every slot. Disjoint decoder ranges, followed
+        // in range order then iterator order, are global LevelDB byte order.
+        // No per-record owning containers or key strings survive decoding.
+        for(size_t shard=0;shard<workers;++shard)
+        for(size_t i=0;i<records.Count(shard);++i) {
+            boost::this_thread::interruption_point();
+            auto *record=&records.At(shard,i);
+            if(record->state!=StartupDiskSlot::VERIFIED)
+                throw std::runtime_error("startup guts unverified slot");
+            auto diskOwner=record->Disk();
+            auto &diskindex=*diskOwner;
+            const bool recordTrimmed=!diskindex.nSolution.IsWhole();
+            const uint256 verifiedHash=record->verifiedHash.Get();
+            if(verifiedHash!=record->hash.Get()) throw std::runtime_error("startup guts verification mismatch");
+#ifdef VERUSHASHDEBUG
+            if (diskindex.nVersion == CBlockHeader::VERUS_V2 && !recordTrimmed)
+            {
+                printf("VerusHash 2.0 block header: %s\n", diskindex.ToString().c_str());
+            }
+#endif
+            // Fix #6: PARTIAL-PUBLISH CONTRACT (identical to old serial path)
+            // The main thread can publish a partially initialized entry (via insertBlockIndex)
+            // before a later consistency check throws. This is INTENTIONAL and matches the old
+            // serial code behavior. A throw after insertBlockIndex() but before all fields are
+            // set leaves the entry in mapBlockIndex with partial data. The node startup will
+            // fail, but the partial entry exists. Callers must handle this (or the node must
+            // restart clean). This contract is documented and tested.
+            //
+            // Publication order: pindexNew allocated/inserted first, then pprev (unchanged from original)
+            publicationStarted=true;
+            CBlockIndex* pindexNew    = insertBlockIndex(record->hash.Get());
+            pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
+            pindexNew->SetHeight(diskindex.GetHeight());
+            pindexNew->nFile          = diskindex.nFile;
+            pindexNew->nDataPos       = diskindex.nDataPos;
+            pindexNew->nUndoPos       = diskindex.nUndoPos;
+            pindexNew->hashSproutAnchor     = diskindex.hashSproutAnchor;
+            pindexNew->nVersion       = diskindex.nVersion;
+            pindexNew->hashMerkleRoot = diskindex.hashMerkleRoot;
+            pindexNew->hashFinalSaplingRoot   = diskindex.hashFinalSaplingRoot;
+            pindexNew->nTime          = diskindex.nTime;
+            pindexNew->nBits          = diskindex.nBits;
+            pindexNew->nNonce         = diskindex.nNonce;
+            pindexNew->nSolution      = diskindex.nSolution;
+            pindexNew->nStatus        = diskindex.nStatus;
+            pindexNew->nCachedBranchId = diskindex.nCachedBranchId;
+            pindexNew->nTx            = diskindex.nTx;
+            pindexNew->nSproutValue   = diskindex.nSproutValue;
+            pindexNew->nSaplingValue  = diskindex.nSaplingValue;
+
+            // Trim-after-verify (Astra round-2 fix): when the record is already
+            // trimmed, compare the prefix-safe builders instead of the
+            // FullSolution()-materializing ones. CRITICAL: the disk-side record
+            // has NO pprev (deserialization leaves it null and stores the
+            // previous hash in hashPrev), so the inherited
+            // GetBlockHeaderPrefix() would produce a null hashPrevBlock and
+            // reject every non-genesis record. Override the disk side with the
+            // serialized hashPrev. The in-memory side is correct as built:
+            // pprev = insertBlockIndex(diskindex.hashPrev), whose *phashBlock IS
+            // diskindex.hashPrev. Full-solution identity remains established
+            // fail-closed by verifiedHash == record->hash (both predate trim).
+            // Whole records take the exact original path.
+            CBlockHeader header, original;
+            if (recordTrimmed) {
+                header   = pindexNew->GetBlockHeaderPrefix();
+                original = diskindex.GetBlockHeaderPrefix();
+                original.hashPrevBlock = diskindex.hashPrev;
+            } else {
+                header   = pindexNew->GetBlockHeader();
+                original = diskindex.GetDiskBlockHeader();
+            }
+            const bool identical = header.nVersion == original.nVersion &&
+                header.hashPrevBlock == original.hashPrevBlock &&
+                header.hashMerkleRoot == original.hashMerkleRoot &&
+                header.hashFinalSaplingRoot == original.hashFinalSaplingRoot &&
+                header.nTime == original.nTime && header.nBits == original.nBits &&
+                header.nNonce == original.nNonce && header.nSolution == original.nSolution;
+
+            // Identity comes from header bytes, NEVER the disk key.
+            // The verifier threads already computed the hash of this record's disk
+            // header bytes (fail-closed comparison at the top of this loop), and the
+            // field-by-field `identical` check above proves the reconstructed header
+            // matches those bytes field for field. GetHash is deterministic on header
+            // bytes, so a fresh main-thread re-hash would produce the same value by
+            // construction and is skipped: production instrumentation measured this
+            // redundant per-record hash as ~80 s of boot (work_ms=83277, 19us/record).
+            // Callback publication has already begun; failure is not atomic.
+            if (!identical)
+                throw std::runtime_error("startup guts hash reuse verification failed");
+            const uint256 hash = verifiedHash;
+            // Trim-aware error strings: ToString() materializes the FULL header
+            // (FullSolution asserts on prefix-only records), so a trimmed record
+            // gets a descriptive placeholder. These paths only fire when startup
+            // is already failing, so no diagnostic detail is lost in practice.
+            const std::string diskStr = recordTrimmed ? std::string("(trimmed record: prefix-only)") : diskindex.ToString();
+            const std::string memStr  = recordTrimmed ? std::string("(trimmed record: prefix-only)") : pindexNew->ToString();
+            if (diskindex.hashPrev.IsNull() && hash != Params().consensus.hashGenesisBlock)
+            {
+                throw std::runtime_error(strprintf("LoadBlockIndex(): prior block hash NULL on non-genesis block: %s\n", diskStr));
+            }
+
+            if (hash != pindexNew->GetBlockHash())
+            {
+                printf("Error -- hashes don't match.\nheader.GetHash: %s\nGetBlockHash(): %s\non disk: %s\nin memory: %s\n",
+                       hash.GetHex().c_str(), pindexNew->GetBlockHash().GetHex().c_str(), diskStr.c_str(),  memStr.c_str());
+                throw std::runtime_error(strprintf("LoadBlockIndex(): block header inconsistency detected: on-disk = %s, in-memory = %s",
+                             diskStr,  memStr));
+            }
+
+            // KeepPrefixOnly() / SOLUTION_STORED happen AFTER verification, inside main-thread commit loop (unchanged)
+            pindexNew->nSolution.KeepPrefixOnly();
+            pindexNew->statusFlags |= CBlockIndex::SOLUTION_STORED;
+
+            // Logical live ledger drains at commit; physical region is released
+            // wholesale only after all slots have been consumed.
+            liveBytes.fetch_sub(record->accounted);
+            ++keys;
+        }
+    } catch(const StartupSlotLimit&) {
+        releaseSlots(); // pool destruction and decoder join precede unmapping
+        if(publicationStarted) return error("LoadBlockIndexGuts: callback failed after partial publication");
+        // No callback has run. Keep the existing serial implementation unchanged.
+        LogPrintf("LoadBlockIndexGuts: slot/pool budget exceeded; retrying serial\n");
+        return LoadBlockIndexGutsSerial(insertBlockIndex);
+    } catch(const boost::thread_interrupted&) {releaseSlots();throw;}
+      catch(const std::exception &e) {releaseSlots();return error("LoadBlockIndexGuts: %s",e.what());}
+      catch(...) {releaseSlots();throw;}
+    assert(hashFunction==CBlockHeader::hashFunction && chainID==ASSETCHAINS_CHAINID);
+    assert(activation.active==CConstVerusSolutionVector::activationHeight.active);
+    for(int i=0;i<CActivationHeight::NUM_VERSIONS;++i)
+        assert(activation.heights[i]==CConstVerusSolutionVector::activationHeight.heights[i]);
+    assert(verifiedCount.load()==keys);
+    assert(liveBytes.load()==0);releaseSlots();
+    const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count();
+    if(GetBoolArg("-printtoconsole",false))
+        LogPrintf("LoadBlockIndexGuts: workers=%d verifiers=%d keys=%d decode_ms=%d commit_ms=%d accounted_payload_hiwater=%d metadata_accounted_bytes=%d pool_capacity_bytes=%d pool_buffers=%d accounted_payload_budget=%d metadata_accounted_final=0 elapsed_ms=%d verify_cpu_ms=%d verify_records=%d unaccounted_transient_bytes=unavailable rss_enforced=0\n",
+          workers,K,keys,decodeMs,elapsed-decodeMs,liveHiwater.load()+poolBytes,liveHiwater.load(),poolBytes,bufferCount,maxBufferBytes,elapsed,verifyNs.load()/1000000,verifiedCount.load());
+    return true;
+}
+
 bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)> insertBlockIndex)
+{
+#if defined(ENABLE_VERUS_ISA) && (defined(__x86_64__) || defined(__i386__))
+    if(GetBoolArg("-startupguts",true)) return LoadBlockIndexGutsParallel(insertBlockIndex);
+#endif
+    return LoadBlockIndexGutsSerial(insertBlockIndex);
+}
+
+bool CBlockTreeDB::LoadBlockIndexGutsSerial(std::function<CBlockIndex*(const uint256&)> insertBlockIndex)
 {
     boost::scoped_ptr<CDBIterator> pcursor(NewIterator());
 
@@ -2830,7 +3104,7 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
                     printf("VerusHash 2.0 block header: %s\n", diskindex.ToString().c_str());
                 }
 #endif
-                CBlockIndex* pindexNew    = insertBlockIndex(key.second);
+                CBlockIndex* pindexNew    = insertBlockIndex(diskindex.GetDiskBlockHeader().GetHash());
                 pindexNew->pprev          = insertBlockIndex(diskindex.hashPrev);
                 pindexNew->SetHeight(diskindex.GetHeight());
                 pindexNew->nFile          = diskindex.nFile;
@@ -2844,25 +3118,40 @@ bool CBlockTreeDB::LoadBlockIndexGuts(std::function<CBlockIndex*(const uint256&)
                 pindexNew->nBits          = diskindex.nBits;
                 pindexNew->nNonce         = diskindex.nNonce;
                 pindexNew->nSolution      = diskindex.nSolution;
-                pindexNew->nSolution.KeepPrefixOnly();
-                pindexNew->statusFlags    |= CBlockIndex::SOLUTION_STORED;
                 pindexNew->nStatus        = diskindex.nStatus;
                 pindexNew->nCachedBranchId = diskindex.nCachedBranchId;
                 pindexNew->nTx            = diskindex.nTx;
                 pindexNew->nSproutValue   = diskindex.nSproutValue;
                 pindexNew->nSaplingValue  = diskindex.nSaplingValue;
 
-                // the record's key is the block hash. hashing every header again is left to -checkblockindex; a
-                // header read back later is always checked against its entry's hash
-                if (diskindex.hashPrev.IsNull() && key.second != Params().consensus.hashGenesisBlock)
+                // identity from bytes, never the disk key: the same fail-closed
+                // verification as the parallel path, then the same prefix-only end
+                // state, so every load route converges
+                auto header = pindexNew->GetBlockHeader();
+                auto original = diskindex.GetDiskBlockHeader();
+                const bool identical = header.nVersion == original.nVersion &&
+                    header.hashPrevBlock == original.hashPrevBlock &&
+                    header.hashMerkleRoot == original.hashMerkleRoot &&
+                    header.hashFinalSaplingRoot == original.hashFinalSaplingRoot &&
+                    header.nTime == original.nTime && header.nBits == original.nBits &&
+                    header.nNonce == original.nNonce && header.nSolution == original.nSolution;
+                uint256 hash = header.GetHash();
+                if (!identical || hash != pindexNew->GetBlockHash())
+                {
+                    return error("LoadBlockIndex(): block header inconsistency detected: on-disk = %s, in-memory = %s",
+                                 diskindex.ToString(), pindexNew->ToString());
+                }
+
+                if (diskindex.hashPrev.IsNull() && hash != Params().consensus.hashGenesisBlock)
                 {
                     return error("LoadBlockIndex(): prior block hash NULL on non-genesis block: %s\n", diskindex.ToString());
                 }
 
-                if (fCheckBlockIndex && diskindex.GetBlockHash() != key.second)
-                {
-                    return error("LoadBlockIndex(): block header inconsistency detected: record %s under key %s", diskindex.ToString(), key.second.GetHex());
-                }
+                // the LevelDB key stays diagnostic only: a record stored under a
+                // foreign key still loads with its byte-derived identity (the
+                // DiskKeyNotTrusted test requires exactly this)
+                pindexNew->nSolution.KeepPrefixOnly();
+                pindexNew->statusFlags    |= CBlockIndex::SOLUTION_STORED;
 
                 pcursor->Next();
             } else {

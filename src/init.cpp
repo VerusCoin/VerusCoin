@@ -5,6 +5,11 @@
 
 #if defined(HAVE_CONFIG_H)
 #include "config/bitcoin-config.h"
+
+#if defined(__linux__)
+#include <malloc.h>
+#include <unistd.h>
+#endif
 #endif
 
 #include "init.h"
@@ -296,6 +301,7 @@ bool static InitWarning(const std::string &str)
 }
 
 bool static Bind(const CService &addr, unsigned int flags) {
+    LogPrintf("Binding to %s\n", addr.ToString());
     if (!(flags & BF_EXPLICIT) && IsLimited(addr))
         return false;
     std::string strError;
@@ -495,6 +501,13 @@ std::string HelpMessage(HelpMessageMode mode)
         strUsage += HelpMessageOpt("-privdb", strprintf("Sets the DB_PRIVATE flag in the wallet db environment (default: %u)", 1));
         strUsage += HelpMessageOpt("-regtest", "Enter regression test mode, which uses a special chain in which blocks can be solved instantly. "
             "This is intended for regression testing tools and app development.");
+        strUsage += HelpMessageOpt("-stickynonce", "LAB: pin template nonce for paramless getblocktemplate calls from the last explicit nonce argument (default: disabled)");
+        strUsage += HelpMessageOpt("-stickysalt", "LAB ONLY: pin 4 bytes into the template hashPreHeader (VerusHash 2.2 seed steering). 0 = off (default)");
+        strUsage += HelpMessageOpt("-grindsalt", "LAB ONLY: grind the template salt per block template until the Case-0x14 fixed point is found (default: off)");
+        strUsage += HelpMessageOpt("-labzeroextradata", "LAB ONLY: emit extraDataSize=0 solution descriptors so unmodified pool validators skip the per-worker ExtraNonce1-in-tail check (fastpath compat)");
+        strUsage += HelpMessageOpt("-grindntime", "LAB ONLY: grind the template nTime (stream[100..103]) per block template until the Case-0x14 fixed point is found; leaves hashPreHeader validator-valid (default: off)");
+        strUsage += HelpMessageOpt("-grindntimefull", "LAB ONLY: with -grindntime, also sweep timestamps outside the block-valid window (share-valid only; a block solved there would be consensus-rejected). Default strict: window only, nTime untouched on a miss");
+        strUsage += HelpMessageOpt("-grindsaltmax=<n>", strprintf("LAB ONLY: max candidates per grind (default: %u)", 20000000));
     }
 
     // strUsage += HelpMessageOpt("-shrinkdebugfile", _("Shrink debug.log file on client startup (default: 1 when no -debug)"));
@@ -908,6 +921,10 @@ static bool DiscoverTimeActivatedSolutionVersion(int32_t version, std::string &e
 
 bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
 {
+    // Startup full-solution buffers now retain and recycle their allocations;
+    // do not impose a process-global glibc arena contention bottleneck.
+
+
 #ifndef _WIN32
     if (GetBoolArg("-sysperms", false)) {
 #ifdef ENABLE_WALLET
@@ -1601,6 +1618,7 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
 
     bool fBound = false;
     if (fListen) {
+        printf("Listen is true\n");
         if (IsArgSet("-bind") || IsArgSet("-whitebind")) {
             BOOST_FOREACH(const std::string& strBind, GetArgs("-bind")) {
                 CService addrBind;
@@ -1620,6 +1638,7 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
         else {
             struct in_addr inaddr_any;
             inaddr_any.s_addr = INADDR_ANY;
+            printf("Bind is false and Getting Listening port\n");
             fBound |= Bind(CService(in6addr_any, GetListenPort()), BF_NONE);
             fBound |= Bind(CService(inaddr_any, GetListenPort()), !fBound ? BF_REPORT_ERROR : BF_NONE);
         }
@@ -1938,12 +1957,43 @@ bool AppInit2(boost::thread_group& threadGroup, CScheduler& scheduler)
                 }
 
                 if (!fReindex) {
-                    uiInterface.InitMessage(_("Rewinding blocks if needed..."));
+                    // NOTE (2026-12-13): this phase is almost always a validation
+                    // scan, not a rewind - RewindBlockIndex walks the whole chain
+                    // checking the consensus timeline and rewinds ONLY if the
+                    // on-disk index was written under different consensus rules.
+                    // On healthy boots nothing is disconnected. Measured ~62s on
+                    // roswell (4.36M blocks), caused by per-block copies of the
+                    // whole consensus config struct - fixed in RewindBlockIndex.
+                    // Nearby remaining boot bottlenecks: the ~64s height-sorted
+                    // chain-summary pass and the ~58s blk-file presence pass,
+                    // both single-threaded full mapBlockIndex walks in
+                    // LoadBlockIndexDB (see comments there).
+                    uiInterface.InitMessage(_("Validating block index consensus timeline..."));
                     if (!RewindBlockIndex(chainparams, clearWitnessCaches)) {
                         strLoadError = _("Unable to rewind the database to a pre-upgrade state. You will need to redownload the blockchain");
                         break;
                     }
                 }
+
+#if defined(__linux__)
+                // Slot metadata has already been munmap'd by the parallel loader.
+                // Remaining worker/transient and serial-path allocations still
+                // use glibc arenas; this one-shot trim can return their free pages.
+                {
+                    long prePages = 0, postPages = 0;
+                    FILE* sm = fopen("/proc/self/statm", "r");
+                    if (sm) { long dummy; if (fscanf(sm, "%ld %ld", &dummy, &prePages) != 2) prePages = 0; fclose(sm); }
+                    int trimmed = malloc_trim(0);
+                    sm = fopen("/proc/self/statm", "r");
+                    if (sm) { long dummy; if (fscanf(sm, "%ld %ld", &dummy, &postPages) != 2) postPages = 0; fclose(sm); }
+                    long pageSize = sysconf(_SC_PAGESIZE);
+                    if (prePages > 0 && postPages > 0)
+                        LogPrintf("malloc_trim after block index load: ok=%d, RSS %ld MiB -> %ld MiB\n",
+                                  trimmed, (prePages * pageSize) >> 20, (postPages * pageSize) >> 20);
+                    else
+                        LogPrintf("malloc_trim after block index load: ok=%d, RSS sample unavailable\n", trimmed);
+                }
+#endif
 
                 if (!IsVerusActive() &&
                     chainActive.Height() > 1)

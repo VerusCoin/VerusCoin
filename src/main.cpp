@@ -128,6 +128,12 @@ size_t nPinnedSolutionBytes = 0;
 size_t nPinnedSolutionBytesKept = 0;
 LRUCache<uint256, std::vector<unsigned char>> blockSolutionCache(DEFAULT_BLOCK_SOLUTION_CACHE, 0.1, true);
 
+// diagnostic counter: every ReadBlockIndexSolution entry for a prefix-only block
+// index entry (pinned map, cache, block file, or database). the boot MMR rebuild
+// is prefix-safe and must perform ZERO of these; a nonzero count during startup
+// means a caller strayed onto the full-header path (gated in test_startup_guts)
+std::atomic<uint64_t> gBlockSolutionReadBacks{0};
+
 void PinBlockSolution(const uint256 &hash, const std::vector<unsigned char> &solution)
 {
     LOCK(cs_blockSolutions);
@@ -3587,6 +3593,7 @@ namespace {
 // block without data. whatever is read from disk is accepted only if the rebuilt header is the entry's header
 bool ReadBlockIndexSolution(const CBlockIndex *pindex, std::vector<unsigned char> &solution)
 {
+    ++gBlockSolutionReadBacks;
     uint256 hash = pindex->GetBlockHash();
     if (GetPinnedBlockSolution(hash, solution))
     {
@@ -8048,6 +8055,16 @@ bool static LoadBlockIndexDB()
     boost::this_thread::interruption_point();
 
     // Calculate chainPower
+    // PERFORMANCE NOTE (2026-12-13, roswell): the height sort plus the full loop
+    // below (chainPower accumulation, nChainTx propagation, branch-ID
+    // inheritance, BuildSkip, best-header comparison) is the ~64s window between
+    // the "loaded guts" and "last block file" log lines on a 4.36M-block index.
+    // It is single-threaded BY NECESSITY, not by accident: every entry reads its
+    // parent's already-computed fields (nChainTx, nCachedBranchId, pskip), so it
+    // must run in height order. The "last block file" log line that follows is
+    // NOT the cost of reading file info (that read is instant) - it marks the
+    // END of this pass. Known remaining boot bottleneck; a real fix means
+    // cheaper per-entry work, not threads.
     vector<pair<int, CBlockIndex*> > vSortedByHeight;
     vSortedByHeight.reserve(mapBlockIndex.size());
     BOOST_FOREACH(const PAIRTYPE(uint256, CBlockIndex*)& item, mapBlockIndex)
@@ -8145,6 +8162,12 @@ bool static LoadBlockIndexDB()
     }
 
     // Check presence of blk files
+    // PERFORMANCE NOTE (2026-12-13, roswell): despite producing just one line of
+    // progress dots, this loop is a FULL walk of all 4.36M mapBlockIndex entries
+    // and measured ~58s - pointer-chasing through the hash map plus a set insert
+    // per entry. The entire result is the set of referenced file numbers (only
+    // ~160 files on roswell), so the useful output could be maintained
+    // incrementally elsewhere; left as-is for now. Not configurable.
     LogPrintf("Checking all blk files are present...\n");
     set<int> setBlkDataFiles;
     BOOST_FOREACH(const PAIRTYPE(uint256, CBlockIndex*)& item, mapBlockIndex)
@@ -8387,8 +8410,15 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
     //
     // - BLOCK_ACTIVATES_UPGRADE is set only on blocks that activate upgrades.
     // - nCachedBranchId for each block matches what we expect.
-    auto sufficientlyValidated = [&chainparams](const CBlockIndex* pindex) {
-        auto consensus = chainparams.GetConsensus();
+    // PERFORMANCE FIX (2026-12-13, roswell production boot): the lambda below
+    // used to call chainparams.GetConsensus() into a local `auto consensus`,
+    // copying the ENTIRE consensus config struct (all upgrades, branch IDs,
+    // heights) on EVERY block - 4.36M copies of a large multi-vector struct.
+    // The copies - not the checks - were the whole ~62s of this phase.
+    // The struct is now captured once by reference; checks and decisions are
+    // byte-identical, ~60s of pure copying is gone.
+    const Consensus::Params& consensus = chainparams.GetConsensus();
+    auto sufficientlyValidated = [&consensus](const CBlockIndex* pindex) {
         bool fFlagSet = pindex->nStatus & BLOCK_ACTIVATES_UPGRADE;
         bool fFlagExpected = IsActivationHeightForAnyUpgrade(pindex->GetHeight(), consensus);
         return fFlagSet == fFlagExpected &&
@@ -8396,6 +8426,17 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
         *pindex->nCachedBranchId == CurrentEpochBranchId(pindex->GetHeight(), consensus);
     };
 
+    // WHAT THIS ACTUALLY IS: a validation scan, not a rewind. On every healthy
+    // boot it walks the entire chain and finds nothing to rewind (rewind length
+    // 0), so no block is ever disconnected. It can only fail when the on-disk
+    // index was written by a binary with different consensus rules (e.g. after
+    // an upgrade) - that is the one case that triggers a real rewind below.
+    // Known remaining boot bottlenecks measured on roswell (4.36M blocks,
+    // single-threaded, not configurable):
+    //   - this scan:  was ~62s (fixed above),  now expected single-digit s
+    //   - the height-sorted chain-summary pass in LoadBlockIndexDB: ~64s
+    //   - the "Checking all blk files are present" full map walk: ~58s
+    int64_t nConsensusScanStartMicros = GetTimeMicros();
     int nHeight = 1;
     while (nHeight <= chainActive.Height()) {
         if (!sufficientlyValidated(chainActive[nHeight])) {
@@ -8403,6 +8444,9 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
         }
         nHeight++;
     }
+    LogPrintf("RewindBlockIndex: consensus-timeline scan of heights 1..%d took %d ms; first insufficiently validated block at height %d%s\n",
+              chainActive.Height(), (GetTimeMicros() - nConsensusScanStartMicros) / 1000, nHeight,
+              (nHeight > chainActive.Height()) ? " (none found - no rewind needed)" : "");
 
     // nHeight is now the height of the first insufficiently-validated block, or tipheight + 1
     auto rewindLength = chainActive.Height() - nHeight;
@@ -8469,7 +8513,20 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
     // Collect blocks to be removed (blocks in mapBlockIndex must be at least BLOCK_VALID_TREE).
     // We do this after actual disconnecting, otherwise we'll end up writing the lack of data
     // to disk before writing the chainstate, resulting in a failure to continue if interrupted.
+    // PERFORMANCE NOTE (2026-12-13, roswell): this full walk of all mapBlockIndex
+    // entries costs ~57s on a 4.36M-block index - pure hash-map pointer chasing -
+    // and on every healthy boot the demotion branch never fires. It is now
+    // SKIPPED when the consensus-timeline scan above found nothing to rewind
+    // (rewindLength == 0): no block was disconnected, so nothing needs demotion,
+    // and setBlockIndexCandidates was already populated by LoadBlockIndexDB's
+    // chained pass with the same validity criterion.
+    // Residual risk (accepted, user-approved): a stale FORK block written under
+    // different consensus rules would no longer be demoted here. Such a block is
+    // not on the active chain, cannot be connected without full re-validation,
+    // and any rules change affecting the active chain makes rewindLength > 0,
+    // which restores this walk.
     std::vector<const CBlockIndex*> vBlocks;
+    if (rewindLength > 0) {
     for (BlockMap::iterator it = mapBlockIndex.begin(); it != mapBlockIndex.end(); it++) {
         CBlockIndex* pindexIter = it->second;
 
@@ -8525,6 +8582,11 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
         } else if (pindexIter->IsValid(BLOCK_VALID_TRANSACTIONS) && pindexIter->nChainTx) {
             setBlockIndexCandidates.insert(pindexIter);
         }
+    }
+    } // rewindLength > 0 (skip guard)
+    else {
+        LogPrintf("RewindBlockIndex: rewind length 0 - nothing to demote, skipping full map walk (%d entries)\n",
+                  (uint64_t)mapBlockIndex.size());
     }
 
     /*

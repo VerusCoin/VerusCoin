@@ -776,6 +776,50 @@ class CCompactSolutionVector
             return *this;
         }
 
+        // Decode directly into caller-provided capacity. Wire format is still
+        // CompactSize + bytes; reject unrepresentable lengths before allocating.
+        template <typename Stream> void ReadWhole(Stream &s)
+        {
+            const uint64_t length = ReadCompactSize(s);
+            if (length > UINT16_MAX)
+                throw std::ios_base::failure("block-index solution exceeds uint16 size");
+            vch.resize(length);
+            if (length) s.read(reinterpret_cast<char*>(vch.data()), length);
+            _size = length;
+            prefixOnly = false;
+        }
+
+        // Return the original allocation and retain only compact descriptor bytes.
+        // Allocate prefix before swapping: failure leaves ownership unchanged.
+        void ReleaseWhole(std::vector<unsigned char> &storage)
+        {
+            assert(IsWhole() && storage.empty());
+            auto prefix = Prefix();
+            vch.swap(storage);
+            vch.swap(prefix);
+            prefixOnly = _size > sizeof(CPBaaSSolutionDescriptor);
+        }
+
+        // Commit-thread reconstruction of an independently verified startup
+        // prefix. Own the bytes; never borrow the mmap slot's lifetime.
+        void SetStartupPrefix(const unsigned char *prefix, size_t length, uint16_t wholeSize)
+        {
+            if (length != std::min<size_t>(wholeSize, sizeof(CPBaaSSolutionDescriptor)))
+                throw std::runtime_error("invalid startup solution prefix length");
+            vch.assign(prefix, prefix + length);
+            _size = wholeSize;
+            prefixOnly = wholeSize > sizeof(CPBaaSSolutionDescriptor);
+        }
+
+        // Validate retained metadata against the independently owned full bytes.
+        bool MatchesReleasedWhole(const std::vector<unsigned char> &whole) const
+        {
+            const size_t prefixSize = std::min(whole.size(), sizeof(CPBaaSSolutionDescriptor));
+            return _size == whole.size() && vch.size() == prefixSize &&
+                prefixOnly == (whole.size() > sizeof(CPBaaSSolutionDescriptor)) &&
+                std::equal(vch.begin(), vch.end(), whole.begin());
+        }
+
         // the size of the whole solution, whether or not all of it is held
         size_t size() const
         {

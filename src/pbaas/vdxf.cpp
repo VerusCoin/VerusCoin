@@ -573,8 +573,12 @@ bool CVDXFEncryptor::GetDecryptionKey(const libzcash::SaplingIncomingViewingKey 
     }
     uint256 pk(keyData);
 
+    // the shared secret of a small-order key is the identity point (01 00 .. 00) whatever the other key is, so
+    // anyone can compute the cipher key: refuse it
     if (cipherData.size() < CHACHA20POLY1305_CIPHEROVERHEAD ||
-        !librustzcash_sapling_ka_agree(pk.begin(), ivk.begin(), dhsecret.begin())) {
+        !librustzcash_sapling_ka_agree(pk.begin(), ivk.begin(), dhsecret.begin()) ||
+        dhsecret == uint256S("0000000000000000000000000000000000000000000000000000000000000001"))
+    {
         return false;
     }
 
@@ -597,7 +601,8 @@ bool CVDXFEncryptor::Decrypt(const libzcash::SaplingIncomingViewingKey &ivk, std
 
     if (encType != ENCRYPTION_CHACHA20POLY1305 ||
         cipherData.size() < CHACHA20POLY1305_CIPHEROVERHEAD ||
-        !librustzcash_sapling_ka_agree(pk.begin(), ivk.begin(), dhsecret.begin())) {
+        !librustzcash_sapling_ka_agree(pk.begin(), ivk.begin(), dhsecret.begin()) ||
+        dhsecret == uint256S("0000000000000000000000000000000000000000000000000000000000000001")) {
         return false;
     }
 
@@ -668,11 +673,14 @@ bool CVDXFEncryptor::Encrypt(const libzcash::SaplingPaymentAddress &saplingAddre
     librustzcash_sapling_generate_r(esk.begin());
 
     if (encType != ENCRYPTION_CHACHA20POLY1305 ||
-        !librustzcash_sapling_ka_derivepublic(saplingAddress.d.begin(), esk.begin(), pk.begin())) {
+        !librustzcash_sapling_ka_derivepublic(saplingAddress.d.begin(), esk.begin(), pk.begin()))
+    {
         return false;
     }
 
-    if (!librustzcash_sapling_ka_agree(saplingAddress.pk_d.begin(), esk.begin(), dhsecret.begin())) {
+    if (!librustzcash_sapling_ka_agree(saplingAddress.pk_d.begin(), esk.begin(), dhsecret.begin()) ||
+        dhsecret == uint256S("0000000000000000000000000000000000000000000000000000000000000001"))
+    {
         return false;
     }
 

@@ -1881,6 +1881,29 @@ bool CheckTransactionWithoutProofVerification(const CTransaction& tx, CValidatio
         }
     }
 
+    if (!tx.vShieldedSpend.empty() || !tx.vShieldedOutput.empty())
+    {
+        static const std::vector<unsigned char> nonCanonicalOne = ParseHex("0100000000000000000000000000000000000000000000000000000000000080");
+        static const std::vector<unsigned char> nonCanonicalMinusOne = ParseHex("00000000fffffffffe5bfeff02a4bd5305d8a10908d83933487d9d2953a7edf3");
+        auto nonCanonical = [](const unsigned char *p) {
+            return memcmp(p, nonCanonicalOne.data(), 32) == 0 || memcmp(p, nonCanonicalMinusOne.data(), 32) == 0;
+        };
+        bool refuse = nonCanonical(tx.bindingSig.data());
+        for (const SpendDescription &spend : tx.vShieldedSpend)
+        {
+            refuse = refuse || nonCanonical(spend.cv.begin()) || nonCanonical(spend.rk.begin()) || nonCanonical(spend.spendAuthSig.data());
+        }
+        for (const OutputDescription &output : tx.vShieldedOutput)
+        {
+            refuse = refuse || nonCanonical(output.cv.begin()) || nonCanonical(output.ephemeralKey.begin());
+        }
+        if (refuse)
+        {
+            return state.DoS(100, error("CheckTransaction(): non-canonical Jubjub point encoding"),
+                             REJECT_INVALID, "bad-txns-sapling-noncanonical-point");
+        }
+    }
+
     // Check for duplicate sapling nullifiers in this transaction
     {
         set<uint256> vSaplingNullifiers;
@@ -6764,7 +6787,8 @@ void FallbackSproutValuePoolBalance(
     const CChainParams& chainparams
 )
 {
-    if (!chainparams.ZIP209Enabled()) {
+    // the fallback is for a chain that sets a Sprout checkpoint block; no Verus chain does
+    if (!chainparams.ZIP209Enabled() || chainparams.SproutValuePoolCheckpointBlockHash().IsNull()) {
         return;
     }
 
@@ -8866,7 +8890,11 @@ void static CheckBlockIndex(const Consensus::Params& consensusParams)
         assert((pindexFirstNeverProcessed != NULL) == (pindex->nChainTx == 0)); // nChainTx != 0 is used to signal that all parent blocks have been processed (but may have been pruned).
         assert((pindexFirstNotTransactionsValid != NULL) == (pindex->nChainTx == 0));
         assert(pindex->GetHeight() == nHeight); // nHeight must be consistent.
-        assert(pindex->pprev == NULL || pindex->chainPower >= pindex->pprev->chainPower); // For every block except the genesis block, the chainwork must be larger than the parent's.
+        // for every block except the genesis block, the chain power is at least the parent's, except across a solution
+        // version that changes the hash: a block timed before the start under a parent that carries the new version is
+        // the old version, and its power compares below any version 9 power whatever its work
+        assert(pindex->pprev == NULL || pindex->chainPower >= pindex->pprev->chainPower ||
+                (pindex->pprev->chainPower.stakeWeighted && !pindex->chainPower.stakeWeighted));
         assert(nHeight < 2 || (pindex->pskip && (pindex->pskip->GetHeight() < nHeight))); // The pskip pointer must point back for all but the first 2 blocks.
         assert(pindexFirstNotTreeValid == NULL); // All mapBlockIndex entries must at least be TREE valid
         if ((pindex->nStatus & BLOCK_VALID_MASK) >= BLOCK_VALID_TREE) assert(pindexFirstNotTreeValid == NULL); // TREE valid implies all parents are TREE valid
@@ -9145,6 +9173,12 @@ void static ProcessGetData(CNode* pfrom, const Consensus::Params& consensusParam
                         }
                         blockHaveData = (mi->second->nStatus & BLOCK_HAVE_DATA);
                     }
+                }
+
+                // a node that does not offer filter service does not serve filtered blocks, so the block is not read
+                if (send && inv.type == MSG_FILTERED_BLOCK && !(nLocalServices & NODE_BLOOM))
+                {
+                    send = false;
                 }
 
                 // Pruned nodes may have deleted the block, so check whether

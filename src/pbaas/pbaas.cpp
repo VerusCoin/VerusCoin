@@ -754,6 +754,12 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
             return state.Error("Import without the post-launch flag: " + cci.ToUniValue().write(1,2));
         }
 
+        // an import reads its export from this chain exactly when this chain is its source system
+        if (height != 1 && cci.IsSameChain() != (cci.sourceSystemID == ASSETCHAINS_CHAINID))
+        {
+            return state.Error("Import same-chain flag does not match its source system: " + cci.ToUniValue().write(1,2));
+        }
+
         if (ccx.IsValid() && ccx.destSystemID != ASSETCHAINS_CHAINID && notarization.IsValid() && !notarization.IsRefunding())
         {
             return state.Error("Invalid import: " + cci.ToUniValue().write(1,2));
@@ -1244,17 +1250,17 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
                     }
                 }
 
-                // once a currency's launch is complete, the flags of its import notarizations do not change: the
-                // import builder carries the prior notarization's flags forward. arbitrage on an import and the next
-                // derivation read them. the imports that follow a block one or definition notarization are part of
-                // the launch and are not covered
-                if (pbn.IsLaunchComplete() &&
-                    !pbn.IsPreLaunch() &&
-                    !pbn.IsBlockOneNotarization() &&
-                    !pbn.IsDefinitionNotarization() &&
-                    notarization.flags != pbn.flags)
+                // the notarization of an import after block one carries launch cleared and same chain, launch confirmed
+                // or refunding, and launch complete once its prior has it or its export is the launch export: the import
+                // builder derives it from the prior notarization, adds launch complete on the launch export, and makes
+                // no other word. the next derivation, arbitrage on an import, the height limit on the notarization and
+                // the index of final notarizations read these flags
+                if (notarization.flags != (CPBaaSNotarization::FLAG_START_NOTARIZATION |
+                                           CPBaaSNotarization::FLAG_SAME_CHAIN |
+                                           (notarization.IsRefunding() ? CPBaaSNotarization::FLAG_REFUNDING : CPBaaSNotarization::FLAG_LAUNCH_CONFIRMED) |
+                                           ((pbn.IsLaunchComplete() || ccx.IsClearLaunch()) ? CPBaaSNotarization::FLAG_LAUNCH_COMPLETE : 0)))
                 {
-                    return state.Error("Import notarization flags do not match the prior notarization of a launched currency: " + cci.ToUniValue().write(1,2));
+                    return state.Error("Import notarization flags are not those of an import: " + cci.ToUniValue().write(1,2));
                 }
 
                 if ((pbn.currencyState.IsLaunchCompleteMarker() && !notarization.currencyState.IsLaunchCompleteMarker()) ||
@@ -2071,7 +2077,8 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
             // chain. the flag decides whether the export carries a notarization or a finalization
             if (thisDef.IsValid() &&
                 ccx.IsPrelaunch() != (thisDef.launchSystemID == ASSETCHAINS_CHAINID &&
-                                      ccx.sourceHeightStart < thisDef.startBlock))
+                                      ccx.sourceHeightStart < thisDef.startBlock) &&
+                !(ConnectedChains.IsFirstDeFiVRSCTEST() && !IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1))))
             {
                 return state.Error("Export pre-launch flag does not match the launch state of " + EncodeDestination(CIdentityID(ccx.destCurrencyID)));
             }
@@ -2444,6 +2451,16 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
                 notarization.notarizationHeight != ccx.sourceHeightEnd)
             {
                 return state.Error("Export notarization flags or height do not match the notarization derived from the prior one");
+            }
+
+            // every field of the export's notarization is the derived one. the builder adds
+            // only the prior notarization it spends, and hashes that prior with the same reference set on it, so those
+            // two fields are taken from the transaction before the whole objects are compared
+            checkNotarization.prevNotarization = notarization.prevNotarization;
+            checkNotarization.hashPrevCrossNotarization = notarization.hashPrevCrossNotarization;
+            if (::AsVector(checkNotarization) != ::AsVector(notarization))
+            {
+                return state.Error("Export notarization does not match the notarization derived from the prior one");
             }
 
             if (ccx.totalFees != CCurrencyValueMap(notarization.currencyState.currencies, notarization.currencyState.fees))

@@ -658,80 +658,80 @@ public:
 
     ADD_SERIALIZE_METHODS;
 
-    template <typename Stream, typename Operation>
-    inline void SerializationOp(Stream& s, Operation ser_action) {
-        int nVersion = s.GetVersion();
+// Fingerprint the actual wire implementation so the startup adapter cannot
+// silently drift. Its static_assert must be reviewed with every wire change.
+#define VERUS_DISK_INDEX_WIRE_IMPLEMENTATION(APPLY) APPLY( \
+    template <typename Stream, typename Operation> \
+    inline void SerializationOp(Stream& s, Operation ser_action) { \
+        int nVersion = s.GetVersion(); DebugDiskSerialization(s, ser_action); \
+        if (!(s.GetType() & SER_GETHASH)) \
+            READWRITE(VARINT(nVersion)); \
+        if (ser_action.ForRead()) { \
+            chainPower = CChainPower(); \
+        } \
+        READWRITE(VARINT(chainPower.nHeight)); \
+        READWRITE(VARINT(nStatus)); \
+        READWRITE(VARINT(nTx)); \
+        if (nStatus & (BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO)) \
+            READWRITE(VARINT(nFile)); \
+        if (nStatus & BLOCK_HAVE_DATA) \
+            READWRITE(VARINT(nDataPos)); \
+        if (nStatus & BLOCK_HAVE_UNDO) \
+            READWRITE(VARINT(nUndoPos)); \
+        if (nStatus & BLOCK_ACTIVATES_UPGRADE) { \
+            if (ser_action.ForRead()) { \
+                uint32_t branchId; \
+                READWRITE(branchId); \
+                nCachedBranchId = branchId; \
+            } else { \
+                /* Branch ID is required when BLOCK_ACTIVATES_UPGRADE is set. */ \
+                assert(nCachedBranchId); \
+                uint32_t branchId = *nCachedBranchId; \
+                READWRITE(branchId); \
+            } \
+        } \
+        READWRITE(hashSproutAnchor); \
+        READWRITE(this->nVersion); \
+        READWRITE(hashPrev); \
+        READWRITE(hashMerkleRoot); \
+        READWRITE(hashFinalSaplingRoot); \
+        READWRITE(nTime); \
+        READWRITE(nBits); \
+        READWRITE(nNonce); \
+        /* Dispatch preserves write-only/CSizeComputer support. */ \
+        SerializeSolution(s, ser_action); \
+        if ((s.GetType() & SER_DISK) && (nVersion >= SPROUT_VALUE_VERSION)) { \
+            READWRITE(nSproutValue); \
+        } \
+        if ((s.GetType() & SER_DISK) && (nVersion >= SAPLING_VALUE_VERSION)) { \
+            READWRITE(nSaplingValue); \
+        } \
+    } \
+    template <typename Stream> \
+    void SerializeSolution(Stream &s, CSerActionUnserialize) \
+    { \
+        nSolution.ReadWhole(s); \
+    } \
+    template <typename Stream> \
+    void SerializeSolution(Stream &s, CSerActionSerialize) \
+    { \
+        assert(nSolution.IsWhole()); \
+        ::Serialize(s, nSolution.vch); \
+    })
+
+
+#define VERUS_DISK_WIRE_CODE(...) __VA_ARGS__
+    VERUS_DISK_INDEX_WIRE_IMPLEMENTATION(VERUS_DISK_WIRE_CODE)
+#undef VERUS_DISK_WIRE_CODE
+
+    template<class Stream, class Operation>
+    void DebugDiskSerialization(Stream &s, Operation op) {
 #ifdef VERUSHASHDEBUG
-        if (!ser_action.ForRead()) printf("Serializing block index %s, stream version: %x\n", ToString().c_str(), nVersion);
+        if (!op.ForRead()) printf("Serializing block index %s, stream version: %x\n", ToString().c_str(), s.GetVersion());
 #endif
-        if (!(s.GetType() & SER_GETHASH))
-            READWRITE(VARINT(nVersion));
-
-        if (ser_action.ForRead()) {
-            chainPower = CChainPower();
-        }
-        READWRITE(VARINT(chainPower.nHeight));
-        READWRITE(VARINT(nStatus));
-        READWRITE(VARINT(nTx));
-        if (nStatus & (BLOCK_HAVE_DATA | BLOCK_HAVE_UNDO))
-            READWRITE(VARINT(nFile));
-        if (nStatus & BLOCK_HAVE_DATA)
-            READWRITE(VARINT(nDataPos));
-        if (nStatus & BLOCK_HAVE_UNDO)
-            READWRITE(VARINT(nUndoPos));
-        if (nStatus & BLOCK_ACTIVATES_UPGRADE) {
-            if (ser_action.ForRead()) {
-                uint32_t branchId;
-                READWRITE(branchId);
-                nCachedBranchId = branchId;
-            } else {
-                // nCachedBranchId must always be set if BLOCK_ACTIVATES_UPGRADE is set.
-                assert(nCachedBranchId);
-                uint32_t branchId = *nCachedBranchId;
-                READWRITE(branchId);
-            }
-        }
-        READWRITE(hashSproutAnchor);
-
-        // block header
-        READWRITE(this->nVersion);
-        READWRITE(hashPrev);
-        READWRITE(hashMerkleRoot);
-        READWRITE(hashFinalSaplingRoot);
-        READWRITE(nTime);
-        READWRITE(nBits);
-        READWRITE(nNonce);
-
-        // a record always carries the whole solution; CBlockTreeDB::WriteBatchSync restores it for an entry holding the prefix
-        if (ser_action.ForRead())
-        {
-            std::vector<unsigned char> wholeSolution;
-            READWRITE(wholeSolution);
-            nSolution = wholeSolution;
-        }
-        else
-        {
-            assert(nSolution.IsWhole());
-            READWRITE(nSolution.vch);
-        }
-
-        // Only read/write nSproutValue if the client version used to create
-        // this index was storing them.
-        if ((s.GetType() & SER_DISK) && (nVersion >= SPROUT_VALUE_VERSION)) {
-            READWRITE(nSproutValue);
-        }
-
-        // Only read/write nSaplingValue if the client version used to create
-        // this index was storing them.
-        if ((s.GetType() & SER_DISK) && (nVersion >= SAPLING_VALUE_VERSION)) {
-            READWRITE(nSaplingValue);
-        }
-
-        // If you have just added new serialized fields above, remember to add
-        // them to CBlockTreeDB::LoadBlockIndexGuts() in txdb.cpp :)
     }
 
-    uint256 GetBlockHash() const
+    CBlockHeader GetDiskBlockHeader() const
     {
         CBlockHeader block;
         block.nVersion        = nVersion;
@@ -742,8 +742,10 @@ public:
         block.nBits           = nBits;
         block.nNonce          = nNonce;
         block.nSolution       = nSolution.FullSolution();
-        return block.GetHash();
+        return block;
     }
+
+    uint256 GetBlockHash() const { return GetDiskBlockHeader().GetHash(); }
 
     std::string ToString() const
     {
@@ -786,6 +788,9 @@ class CChain {
 private:
     std::vector<CBlockIndex*> vChain;
     ChainMerkleMountainRange mmr;
+    // MMR leaves for this chain, built once per block by SetTip() so the
+    // mountain range does not recompute each leaf while forming parent nodes
+    std::vector<ChainMMRNode> mmrLeafCache;
     CBlockIndex *lastTip;
 
 public:
@@ -844,6 +849,8 @@ public:
 
     ChainMMRNode GetMMRNode(int index) const
     {
+        if (index >= 0 && (size_t)index < mmrLeafCache.size())
+            return mmrLeafCache[index];
         return vChain[index]->GetBlockMMRNode();
     }
 

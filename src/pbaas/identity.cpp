@@ -133,8 +133,10 @@ bool CIdentity::IsInvalidMutation(const CIdentity &newIdentity, uint32_t height,
                     // which can change the new unlock time
                     if (newIdentity.IsLocked())
                     {
+                        // the unlock that follows is included at or above this height and at or below its own expiry,
+                        // so measured from this height no relock and unlock pair ends before the countdown it replaces
                         if (heightLocking ?
-                              (std::min<uint64_t>(expiryHeight ? expiryHeight : UINT32_MAX, (uint64_t)height + DEFAULT_PRE_BLOSSOM_TX_EXPIRY_DELTA) + newIdentity.unlockAfter < unlockAfter) :
+                              ((uint64_t)height + newIdentity.unlockAfter < unlockAfter) :
                               (expiryHeight + newIdentity.unlockAfter < unlockAfter))
                         {
                             return true;
@@ -2733,6 +2735,7 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
     if (height <= 1 || !cachedIDPrecheckData.Get(cacheKey, pCachedData) || !pCachedData)
     {
         uint160 lastIdentityID;
+        uint32_t lastIdentityFlags = 0;
         precheckData.idOutputNums.resize(tx.vout.size());
         for (int i = 0; i < tx.vout.size(); i++)
         {
@@ -2775,6 +2778,10 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                             if (!lastIdentityID.IsNull() &&
                                 (CIdentity::GetID(nameRes.name, parentID) == lastIdentityID))
                             {
+                                if (height != 1 && (lastIdentityFlags & ~CIdentity::FLAG_LOCKED))
+                                {
+                                    return state.Error("New identity registration with a flag other than locked " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                                }
                                 std::get<1>(precheckData.idOutputFlagsIdentity[lastIdentityID]) |= CIDPrecheckData::FLAG_NEW_REGISTRATION;
                                 validReservation = true;
                             }
@@ -2811,6 +2818,10 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                             if (!lastIdentityID.IsNull() &&
                                 (CIdentity::GetID(advNameRes.name, parentID) == lastIdentityID))
                             {
+                                if (height != 1 && (lastIdentityFlags & ~CIdentity::FLAG_LOCKED))
+                                {
+                                    return state.Error("New identity registration with a flag other than locked " + tx.GetHash().GetHex() + ":" + std::to_string(i));
+                                }
                                 std::get<1>(precheckData.idOutputFlagsIdentity[lastIdentityID]) |= CIDPrecheckData::FLAG_NEW_REGISTRATION;
                                 validReservation = true;
                             }
@@ -2892,6 +2903,7 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                                 return false;
                             }
                             lastIdentityID = outputIdentity.GetID();
+                            lastIdentityFlags = outputIdentity.flags;
                             precheckData.idOutputFlagsIdentity.insert({outputIdentity.GetID(), {i, validImport ? CIDPrecheckData::FLAG_IMPORTED : 0}});
                             precheckData.idOutputNums[i] = outputIdentity.GetID();
                         }

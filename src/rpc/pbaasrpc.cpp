@@ -6885,7 +6885,9 @@ CAmount GetNecessaryAmountForConversion(const CCurrencyDefinition &destSystem,
     }
 
     // each pass closes the shortfall by the share of the destination reserve that is left after the
-    // conversion, so 500 passes reach any amount up to about 95% of a reserve
+    // conversion, so 500 passes reach any amount up to about 99.9% of a reserve (TODO: confirm with test)
+    CAmount lastStartingInput = 0;
+    CAmount lastDestCurAmount = 0;
     int searchPasses = 0;
 
     do
@@ -6981,6 +6983,23 @@ CAmount GetNecessaryAmountForConversion(const CCurrencyDefinition &destSystem,
                 state.Error("Amount is not available from this converter");
                 return 0;
             }
+
+            // the amount delivered rises with the input, and more slowly the more is taken, so a step sized from the
+            // last two passes stays short of the answer and reaches it in far fewer passes than the price estimate
+            // does close to a reserve
+            if (lastDestCurAmount > 0 && destCurAmount > lastDestCurAmount && startingInput > lastStartingInput)
+            {
+                arith_uint256 bigStep = (arith_uint256((uint64_t)(destAmount - destCurAmount)) * arith_uint256((uint64_t)(startingInput - lastStartingInput))) /
+                                        arith_uint256((uint64_t)(destCurAmount - lastDestCurAmount));
+                if (bigStep > arith_uint256((uint64_t)nextError) &&
+                    bigStep < arith_uint256((uint64_t)(INT64_MAX - startingInput)))
+                {
+                    nextError = (CAmount)bigStep.GetLow64();
+                }
+            }
+            lastStartingInput = startingInput;
+            lastDestCurAmount = destCurAmount;
+
             if (!nextError || nextError == lastError)
             {
                 nextError++;
@@ -12630,7 +12649,7 @@ UniValue sendcurrency(const UniValue& params, bool fHelp)
                                 !cnd.vtx[cnd.lastConfirmed].second.currencyState.IsPrelaunch() &&
                                 nextLegFeeInGatewayCur > cnd.vtx[cnd.lastConfirmed].second.currencyState.reserves[currencyMap[dest.gatewayID]] / 10)
                             {
-                                throw JSONRPCError(RPC_INVALID_PARAMETER, "The converter's reserve of " + destSystemDef.name + " is too small to convert this transfer's fee. Pay the fee in " + destSystemDef.name + " with \"feecurrency\".");
+                                throw JSONRPCError(RPC_INVALID_PARAMETER, "The converter's reserve of " + exportSystemDef.name + " is too small to convert this transfer's fee. Pay the fee in " + exportSystemDef.name + " with \"feecurrency\".");
                             }
 
                             dest.fees = requiredFees;
@@ -15080,7 +15099,7 @@ UniValue registernamecommitment(const UniValue& params, bool fHelp)
             throw JSONRPCError(RPC_INVALID_PARAMETER, "If control address in an identity, this wallet must have the ability to sign");
         }
     }
-    else if (dest.which() == COptCCParams::ADDRTYPE_PK || dest.which() == COptCCParams::ADDRTYPE_PK)
+    else if (dest.which() == COptCCParams::ADDRTYPE_PK || dest.which() == COptCCParams::ADDRTYPE_PKH)
     {
         LOCK(pwalletMain->cs_wallet);
         if (!pwalletMain->HaveKey(GetDestinationID(dest)))

@@ -4043,7 +4043,7 @@ CBlockTemplate* CreateNewBlockWithKey(CReserveKey& reservekey, int32_t nHeight, 
         }
         if (minerOutputs.size())
         {
-            return CreateNewBlock(Params(), minerOutputs, false, useNonce);
+            return CreateNewBlock(Params(), minerOutputs, isStake, useNonce);
         }
         LogPrintf("%s: invalid -miningdistribution parameter\n", __func__);
     }

@@ -43,10 +43,16 @@ class IsValidAddressForNetwork : public boost::static_visitor<bool> {
         }
 
         bool operator()(const libzcash::SaplingPaymentAddress &addr) const {
-            if (SAPLING_BRANCH_ID == branchId)
-                return true;
-            else
-                return false;
+            // a usable address has a valid diversifier and a transmission key that is a point of the curve and not of
+            // small order. key agreement with the scalar one multiplies the key by the cofactor: it fails for bytes
+            // that are not a point and gives the identity point, 01 00 .. 00, for each of the eight small-order
+            // points, which include both non-canonical encodings
+            uint256 one = uint256S("0000000000000000000000000000000000000000000000000000000000000001");
+            uint256 cofactored;
+            return SAPLING_BRANCH_ID == branchId &&
+                    librustzcash_check_diversifier(addr.d.data()) &&
+                    librustzcash_sapling_ka_agree(addr.pk_d.begin(), one.begin(), cofactored.begin()) &&
+                    cofactored != one;
         }
 };
 

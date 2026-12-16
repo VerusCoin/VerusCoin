@@ -8966,7 +8966,9 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                             }
                             else
                             {
-                                return state.Error(errorPrefix + "invalid identity signature");
+                                // an identity this wallet cannot sign for, such as one that only names an identity of
+                                // ours as an authority, is skipped. the pass still signs for the others
+                                LogPrint("notarization", "%s: cannot sign to reject for %s, skipped\n", __func__, EncodeDestination(oneID).c_str());
                             }
                         }
                     }
@@ -9361,7 +9363,9 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                         }
                         else
                         {
-                            return failUnlessQueued(errorPrefix + "invalid identity signature");
+                            // an identity this wallet cannot sign for, such as one that only names an identity of ours
+                            // as an authority, is skipped. the pass still signs for the others and submits what it has
+                            LogPrint("notarization", "%s: cannot sign to confirm for %s, skipped\n", __func__, EncodeDestination(oneID).c_str());
                         }
                     }
                 }

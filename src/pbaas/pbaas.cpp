@@ -747,6 +747,19 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
             return true;
         }
 
+        // every import but a definition import carries the post-launch flag. the import builder sets it on each
+        // import it makes and reads it on a currency's last import to tell the first import from every later one
+        if (height != 1 && !cci.IsPostLaunch())
+        {
+            return state.Error("Import without the post-launch flag: " + cci.ToUniValue().write(1,2));
+        }
+
+        // an import reads its export from this chain exactly when this chain is its source system
+        if (height != 1 && cci.IsSameChain() != (cci.sourceSystemID == ASSETCHAINS_CHAINID))
+        {
+            return state.Error("Import same-chain flag does not match its source system: " + cci.ToUniValue().write(1,2));
+        }
+
         if (ccx.IsValid() && ccx.destSystemID != ASSETCHAINS_CHAINID && notarization.IsValid() && !notarization.IsRefunding())
         {
             return state.Error("Invalid import: " + cci.ToUniValue().write(1,2));
@@ -821,12 +834,12 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
                 // a post block 1 launch import is the first import after its currency's definition import,
                 // from a source that is not another PBaaS chain, which is where the import builder sets the flag
                 if (height != 1 &&
-                    cci.IsInitialLaunchImport() &&
-                    !(priorImport.IsValid() &&
-                      priorImport.IsDefinitionImport() &&
-                      !(sourceSystem.IsValid() && sourceSystem.IsPBaaSChain() && cci.sourceSystemID != ASSETCHAINS_CHAINID)))
+                    cci.IsInitialLaunchImport() !=
+                    (priorImport.IsValid() &&
+                     priorImport.IsDefinitionImport() &&
+                     !(sourceSystem.IsValid() && sourceSystem.IsPBaaSChain() && cci.sourceSystemID != ASSETCHAINS_CHAINID)))
                 {
-                    return state.Error("Launch import that does not follow its currency's definition import: " + cci.ToUniValue().write(1,2));
+                    return state.Error("Launch import flag does not match the import's place after its currency's definition import: " + cci.ToUniValue().write(1,2));
                 }
 
                 if (!priorImport.IsValid() || priorImport.exportTxId.IsNull())
@@ -1235,6 +1248,19 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
                     {
                         return state.Error("Cannot get notarization for import's export: " + cci.ToUniValue().write(1,2));
                     }
+                }
+
+                // the notarization of an import after block one carries launch cleared and same chain, launch confirmed
+                // or refunding, and launch complete once its prior has it or its export is the launch export: the import
+                // builder derives it from the prior notarization, adds launch complete on the launch export, and makes
+                // no other word. the next derivation, arbitrage on an import, the height limit on the notarization and
+                // the index of final notarizations read these flags
+                if (notarization.flags != (CPBaaSNotarization::FLAG_START_NOTARIZATION |
+                                           CPBaaSNotarization::FLAG_SAME_CHAIN |
+                                           (notarization.IsRefunding() ? CPBaaSNotarization::FLAG_REFUNDING : CPBaaSNotarization::FLAG_LAUNCH_CONFIRMED) |
+                                           ((pbn.IsLaunchComplete() || ccx.IsClearLaunch()) ? CPBaaSNotarization::FLAG_LAUNCH_COMPLETE : 0)))
+                {
+                    return state.Error("Import notarization flags are not those of an import: " + cci.ToUniValue().write(1,2));
                 }
 
                 if ((pbn.currencyState.IsLaunchCompleteMarker() && !notarization.currencyState.IsLaunchCompleteMarker()) ||
@@ -1699,11 +1725,56 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
             {
                 return state.Error("System thread export cannot burn");
             }
+            // a system thread export continues its system's export thread. the transaction spends the thread's prior
+            // export, a primary export to the system currency or a system thread export, at the input below the
+            // primary's first transfer input, where the export builder puts it, and the system thread export repeats
+            // that export's range. the importing system takes this chain's exports in the order of that thread
+            if (!isPreSync && height != 1 && !ccxp.IsChainDefinition())
+            {
+                if (ccxp.firstInput < 1 || ccxp.firstInput > (int32_t)tx.vin.size())
+                {
+                    return state.Error("System thread export without the prior export of its thread");
+                }
+                CTxOut priorSysTxOut;
+                CCrossChainExport priorSysCCX;
+                int priorSysLoads = 0;
+                if (!GetSpentOutput(tx.vin[ccxp.firstInput - 1].prevout, priorSysTxOut, priorSysLoads, 1))
+                {
+                    return state.Error("Cannot get input for export tx");
+                }
+                if (!(priorSysCCX = CCrossChainExport(priorSysTxOut.scriptPubKey)).IsValid() ||
+                    priorSysCCX.IsSupplemental() ||
+                    priorSysCCX.destSystemID != ccx.destSystemID ||
+                    priorSysCCX.destCurrencyID != ccx.destSystemID ||
+                    priorSysCCX.sourceHeightStart != ccx.sourceHeightStart ||
+                    priorSysCCX.sourceHeightEnd != ccx.sourceHeightEnd ||
+                    ccx.flags != (priorSysCCX.flags | CCrossChainExport::FLAG_SYSTEMTHREAD))
+                {
+                    return state.Error("System thread export does not continue its system's export thread");
+                }
+            }
             return true;
         }
         return state.Error("Invalid system thread export");
     }
 
+    // an export to a currency on another system, other than that system's own currency, carries the system's thread
+    // export in the next output, where GetExportInfo steps over it. the system export index holds the transaction
+    // only through that output, so without it the other system never imports the export
+    if (height > 1 &&
+        !ccx.IsChainDefinition() &&
+        ccx.destSystemID != ASSETCHAINS_CHAINID &&
+        ccx.destCurrencyID != ccx.destSystemID)
+    {
+        CCrossChainExport sysThreadCCX;
+        if (outNum + 1 >= tx.vout.size() ||
+            !(sysThreadCCX = CCrossChainExport(tx.vout[outNum + 1].scriptPubKey)).IsValid() ||
+            !sysThreadCCX.IsSystemThreadExport() ||
+            sysThreadCCX.destSystemID != ccx.destSystemID)
+        {
+            return state.Error("Export to a currency on another system without its system thread export");
+        }
+    }
     if (height > 1 && ccx.sourceHeightEnd >= height && ccx.sourceSystemID == ASSETCHAINS_CHAINID)
     {
         return state.Error("Export source height is too high for current height");
@@ -1868,6 +1939,17 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
                     return state.Error("Invalid export chain");
                 }
             }
+            // the prior export sits where the export builder puts it and where the import looks for it: at the input
+            // below the first transfer input, or two below it when the export goes to a currency on another system
+            // and that system's thread export takes the input between. an export to this chain with first input 0
+            // is left alone, since its import searches every input; another system never imports one
+            int32_t priorExportOffset = (ccx.destSystemID != ASSETCHAINS_CHAINID && ccx.destCurrencyID != ccx.destSystemID) ? 2 : 1;
+            if (i < tx.vin.size() &&
+                (ccx.destSystemID != ASSETCHAINS_CHAINID || ccx.firstInput > 0) &&
+                i != ccx.firstInput - priorExportOffset)
+            {
+                return state.Error("Export does not spend the prior export at the input the export builder puts it");
+            }
         }
 
         // make sure that every reserve transfer that SHOULD BE included (all mined in relevant blocks) IS included, no exceptions
@@ -1966,6 +2048,48 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
             }
             return state.Error("Export is not exporting cross chain transfers correctly as required by protocol, currencyid: " +
                                 EncodeDestination(CIdentityID(ccx.destCurrencyID)) + " hash: " + tx.GetHash().GetHex());
+        }
+
+        // an export's range is the one the export builder makes. an export that clears a
+        // launch ends on the block before the start block and no other export does. any other export carries at least
+        // one transfer and ends on the block of its last one: CalcTxInputs returns no transfers both when none are due
+        // and when the newest is too new to decide on, and an export of nothing over that range would put the transfers
+        // in it out of reach. block one of a PBaaS chain starts its export threads with no transfers and is exempt
+        if (height != 1)
+        {
+            if (!isClearLaunchExport && !txInputVec.size())
+            {
+                return state.Error("Export without transfers for " + EncodeDestination(CIdentityID(ccx.destCurrencyID)));
+            }
+            if (ccx.sourceHeightEnd != addHeight)
+            {
+                return state.Error("Export does not end on the block of its last transfer or the block before launch");
+            }
+            if (!isClearLaunchExport &&
+                thisDef.IsValid() &&
+                thisDef.launchSystemID == ASSETCHAINS_CHAINID &&
+                thisDef.startBlock &&
+                ccx.sourceHeightEnd == thisDef.startBlock - 1)
+            {
+                return state.Error("Only the export that clears a launch ends on the block before the start block");
+            }
+            // an export is pre-launch exactly when it starts before the start block of a currency launched from this
+            // chain. the flag decides whether the export carries a notarization or a finalization
+            if (thisDef.IsValid() &&
+                ccx.IsPrelaunch() != (thisDef.launchSystemID == ASSETCHAINS_CHAINID &&
+                                      ccx.sourceHeightStart < thisDef.startBlock) &&
+                !(ConnectedChains.IsFirstDeFiVRSCTEST() && !IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(height - 1))))
+            {
+                return state.Error("Export pre-launch flag does not match the launch state of " + EncodeDestination(CIdentityID(ccx.destCurrencyID)));
+            }
+            // a primary export that is not a definition carries one of the three flag words the export builder
+            // writes: pre-launch, pre-launch with clear launch, or post-launch. the import builder sets the launch
+            // complete marker from post-launch, and the finalization that lists an export for import goes by it
+            if (ccx.IsPostlaunch() == ccx.IsPrelaunch() ||
+                (ccx.flags & ~(CCrossChainExport::FLAG_PRELAUNCH | CCrossChainExport::FLAG_CLEARLAUNCH | CCrossChainExport::FLAG_POSTLAUNCH)))
+            {
+                return state.Error("Export flags are not those of a pre-launch, launch or post-launch export");
+            }
         }
 
         std::set<std::pair<uint256, int>> utxos;
@@ -2318,6 +2442,25 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
                     }
                     return state.Error("Invalid notarization mutation\n");
                 }
+            }
+
+            // the flags of the export's notarization are the ones derived from the prior
+            // notarization and its height is the last block the export covers, as the export builder makes them. the
+            // import of a launch export decides or completes the launch from them
+            if (checkNotarization.flags != notarization.flags ||
+                notarization.notarizationHeight != ccx.sourceHeightEnd)
+            {
+                return state.Error("Export notarization flags or height do not match the notarization derived from the prior one");
+            }
+
+            // every field of the export's notarization is the derived one. the builder adds
+            // only the prior notarization it spends, and hashes that prior with the same reference set on it, so those
+            // two fields are taken from the transaction before the whole objects are compared
+            checkNotarization.prevNotarization = notarization.prevNotarization;
+            checkNotarization.hashPrevCrossNotarization = notarization.hashPrevCrossNotarization;
+            if (::AsVector(checkNotarization) != ::AsVector(notarization))
+            {
+                return state.Error("Export notarization does not match the notarization derived from the prior one");
             }
 
             if (ccx.totalFees != CCurrencyValueMap(notarization.currencyState.currencies, notarization.currencyState.fees))
@@ -4921,6 +5064,32 @@ bool PrecheckCurrencyDefinition(const CTransaction &tx, int32_t outNum, CValidat
                         !pbn.currencyState.IsPrelaunch()))
                     {
                         return state.Error("New currency definition must have valid notarization state on output");
+                    }
+                    // a currency that starts in pre-launch is defined with nothing of its launch decided: its definition
+                    // notarization carries the definition, pre-launch and same chain flags and no other, and its state
+                    // the pre-launch flag, with the fractional flag for a fractional currency. every notarization of
+                    // the launch derives its flags from these
+                    if (!newCurrency.IsGateway() &&
+                        newCurrency.GetID() != ASSETCHAINS_CHAINID &&
+                        (pbn.flags != (CPBaaSNotarization::FLAG_DEFINITION_NOTARIZATION | CPBaaSNotarization::FLAG_PRE_LAUNCH | CPBaaSNotarization::FLAG_SAME_CHAIN) ||
+                         pbn.currencyState.flags != (CCurrencyState::FLAG_PRELAUNCH | (newCurrency.IsFractional() ? CCurrencyState::FLAG_FRACTIONAL : 0))))
+                    {
+                        return state.Error("New currency definition must have a notarization with only the definition, pre-launch and same chain flags");
+                    }
+                    // nothing precedes the definition notarization of a currency that starts in pre-launch and nothing
+                    // is proven by it: it names no prior notarization and carries no proof root, no state of another
+                    // currency and no proposer. every notarization of the launch is derived from it and copies these
+                    // fields. its nodes are the definer's
+                    if (!newCurrency.IsGateway() &&
+                        newCurrency.GetID() != ASSETCHAINS_CHAINID &&
+                        (!pbn.prevNotarization.hash.IsNull() ||
+                         pbn.prevHeight ||
+                         !pbn.hashPrevCrossNotarization.IsNull() ||
+                         pbn.proofRoots.size() ||
+                         pbn.currencyStates.size() ||
+                         ::AsVector(pbn.proposer) != ::AsVector(CTransferDestination())))
+                    {
+                        return state.Error("New currency definition must have a notarization with no prior, proof root, other currency state or proposer");
                     }
                 }
 

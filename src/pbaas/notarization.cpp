@@ -1587,8 +1587,16 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                 // every preconversion is counted once: the reserves in of the exports before this one, which the state
                 // carries, plus this export's. under the improved check newPreConversionReservesIn already starts from
                 // the reserves in the state
+
+                // exemption for the existing VRSCTEST testnet only
+                // TODO: this exemption condition can be removed once the first DeFi testnet is reset
+                // when removed, countOnce should be replaced with improvedMinCheck in the next statement.
+                bool countOnce = improvedMinCheck &&
+                                !(ConnectedChains.IsFirstDeFiVRSCTEST() &&
+                                    !IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(notaHeight)));
+
                 CCurrencyValueMap preConvertedMap = (CCurrencyValueMap(destCurrency.currencies, newNotarization.currencyState.reserveIn) +
-                                                     (improvedMinCheck ? exportPreConversionsIn : newPreConversionReservesIn)).CanonicalMap();
+                                                    (countOnce ? exportPreConversionsIn : newPreConversionReservesIn)).CanonicalMap();
 
                 if (destCurrency.minPreconvert.size() && destCurrency.minPreconvert.size() == destCurrency.currencies.size())
                 {

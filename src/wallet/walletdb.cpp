@@ -1458,8 +1458,14 @@ bool CWalletDB::Recover(CDBEnv& dbenv, const std::string& filename, bool fOnlyKe
                 fReadOK = ReadKeyValue(&dummyWallet, ssKey, ssValue,
                                         wss, strType, strErr);
             }
-            if (!IsKeyType(strType))
+
+            if (!IsKeyType(strType) &&
+                strType != "idtrust" && strType != "idtrustmode" &&
+                strType != "curtrust" && strType != "curtrustmode")
+            {
                 continue;
+            }
+
             if (!fReadOK)
             {
                 LogPrintf("WARNING: CWalletDB::Recover skipping %s: %s\n", strType, strErr);

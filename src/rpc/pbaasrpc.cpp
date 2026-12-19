@@ -1980,7 +1980,12 @@ bool CConnectedChains::GetLastSourceImport(const uint160 &sourceSystemID,
     CAddressUnspentDbEntry foundOutput;
     for (const auto &output : unspentOutputs)
     {
-        if (output.second.script.IsPayToCryptoCondition(p) && p.IsValid() &&
+        // the chainstate is authoritative: an index row whose output it does not hold unspent was left by a block
+        // that is no longer in the chain
+        const CCoins *importCoins = pcoinsTip->AccessCoins(output.first.txhash);
+        if (importCoins &&
+            importCoins->IsAvailable(output.first.index) &&
+            output.second.script.IsPayToCryptoCondition(p) && p.IsValid() &&
             p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
             p.vData.size())
         {
@@ -2663,6 +2668,7 @@ bool SelectArbitrageFromOffers(const std::vector<
                 uint160 currencyInID, currencyOutID;
                 std::map<std::pair<uint160, uint160>, std::tuple<int64_t, int64_t, int64_t, std::pair<CInputDescriptor, CReserveTransfer>>> mostProfitablePairs;
                 std::tuple<int64_t, int64_t, int64_t, std::pair<CInputDescriptor, CReserveTransfer>> mostProfitablePair;
+                std::set<COutPoint> offersTried;
 
                 for (auto offerIt = offers.begin(); offerIt != offers.end(); offerIt++)
                 {
@@ -2687,7 +2693,10 @@ bool SelectArbitrageFromOffers(const std::vector<
                             CCurrencyValueMap neededCurrency;
                             neededCurrency.valueMap[ASSETCHAINS_CHAINID] = ConnectedChains.ThisChain().GetTransactionImportFee();
                             neededCurrency.valueMap[currencyOutID] += std::get<4>(rIt->first);
-                            if (!(availableCurrencies - neededCurrency).HasNegative())
+
+                            // an offer between two arbitrage currencies is listed in both of their maps; it is solved once
+                            if (offersTried.insert(rIt->second.second.first.txIn.prevout).second &&
+                                !(availableCurrencies - neededCurrency).HasNegative())
                             {
                                 CAmount profit = 0;
                                 auto lastProfitIt = mostProfitablePairs.find(std::make_pair(currencyInID, currencyOutID));
@@ -2784,8 +2793,13 @@ bool SelectArbitrageFromOffers(const std::vector<
                                 rIt = offerIt->lower_bound({1, currencyInID, currencyOutID, 0, 0});
                             }
 
-                        // if out of space behind us, move to next set of offers
-                        } while (rIt-- != offerIt->begin());
+                            // if out of space behind us, move to next set of offers
+                            if (rIt == offerIt->begin())
+                            {
+                                break;
+                            }
+                            rIt--;
+                        } while (true);
 
                         // now, we have a map of independently profitable pairs that we can also independently fulfill
                         // for the first version, just pick the one that is most profitable
@@ -3677,7 +3691,10 @@ UniValue getlastimportfrom(const UniValue& params, bool fHelp)
         for (auto &txidx : unspentOutputs)
         {
             COptCCParams p;
-            if (txidx.second.script.IsPayToCryptoCondition(p) &&
+            const CCoins *importCoins = pcoinsTip->AccessCoins(txidx.first.txhash);
+            if (importCoins &&
+                importCoins->IsAvailable(txidx.first.index) &&
+                txidx.second.script.IsPayToCryptoCondition(p) &&
                 p.IsValid() &&
                 p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
                 p.vData.size() &&
@@ -13459,7 +13476,8 @@ UniValue getcurrencystate(const UniValue& params, bool fHelp)
         }
         else
         {
-            currencyState = ConnectedChains.GetCurrencyState(currencyID, i, (i + step) > end);
+            // pending transfers are added only to the entry for the tip, where they are the transfers pending now
+            currencyState = ConnectedChains.GetCurrencyState(currencyID, i, i >= chainActive.Height());
         }
         UniValue entry(UniValue::VOBJ);
         entry.push_back(Pair("height", i));
@@ -18414,6 +18432,8 @@ UniValue setidentitytrust(const UniValue& params, bool fHelp)
         }
     }
 
+    bool removedOne = false;
+
     // if we have ratings to set, do it
     if (setRatings.isObject())
     {
@@ -18437,6 +18457,13 @@ UniValue setidentitytrust(const UniValue& params, bool fHelp)
                 vdxfKey = GetDestinationID(destKey);
             }
             pwalletMain->SetIdentityTrust(vdxfKey, oneRating);
+
+            // an identity this call puts outside the lists is not kept in this wallet
+            if (pwalletMain->IsBlockedIdentity(vdxfKey))
+            {
+                pwalletMain->RemoveIdentity(CIdentityMapKey(vdxfKey));
+                removedOne = true;
+            }
         }
     }
 
@@ -18459,6 +18486,22 @@ UniValue setidentitytrust(const UniValue& params, bool fHelp)
                 vdxfKey = GetDestinationID(destKey);
             }
             pwalletMain->RemoveIdentityTrust(vdxfKey);
+
+            // an identity this call puts outside the lists is not kept in this wallet
+            if (pwalletMain->IsBlockedIdentity(vdxfKey))
+            {
+                pwalletMain->RemoveIdentity(CIdentityMapKey(vdxfKey));
+                removedOne = true;
+            }
+        }
+    }
+
+    if (removedOne)
+    {
+        // balances are recalculated without the removed identities
+        for (auto &txidAndWtx : pwalletMain->mapWallet)
+        {
+            txidAndWtx.second.MarkDirty();
         }
     }
 

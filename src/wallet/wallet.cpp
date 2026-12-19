@@ -2146,7 +2146,14 @@ bool CWallet::VerusSelectStakeOutput(CBlock *pBlock, arith_uint256 &hashResult, 
 
         std::map<uint160, uint32_t> idHeights;
 
-        bool isVerusETHBridgeCleanup = IsBridgeCleanupWindowOpen(pBlock->nTime);
+        // the script check reads the window from the time of the block this one is built on (spendTime in
+        // ContextualCheckInputs), so stake selection reads the same time
+        uint32_t stakeSpendTime;
+        {
+            LOCK(cs_main);
+            stakeSpendTime = chainActive.ChainTimeAtOrBefore(nHeight - 1);
+        }
+        bool isVerusETHBridgeCleanup = IsBridgeCleanupWindowOpen(stakeSpendTime);
 
         BOOST_FOREACH(COutput &txout, vecOutputs)
         {
@@ -3242,6 +3249,13 @@ bool CWallet::AddToWalletIfInvolvingMe(const CTransaction& tx, const CBlock* pbl
                         if (IsBlockedIdentity(idID))
                         {
                             canSignCanSpend = std::make_pair(false, false);
+
+                            // an identity the trust lists exclude is not kept in this wallet. with its records gone,
+                            // the loss of control below removes what was here only because of it
+                            if (pblock)
+                            {
+                                RemoveIdentity(CIdentityMapKey(idID));
+                            }
                         }
 
                         // store transitions as needed in the wallet
@@ -7403,9 +7417,6 @@ CAmount CWallet::GetMinimumFee(unsigned int nTxBytes, unsigned int nConfirmTarge
     return nFeeNeeded;
 }
 
-
-void komodo_prefetch(FILE *fp);
-
 DBErrors CWallet::InitalizeCryptedLoad()
 {
     return CWalletDB(strWalletFile,"cr+").InitalizeCryptedLoad(this);
@@ -7424,16 +7435,7 @@ DBErrors CWallet::LoadWallet(bool& fFirstRunRet)
     LOCK2(cs_main, cs_wallet);
 
     fFirstRunRet = false;
-    if ( 0 ) // doesnt help
-    {
-        fprintf(stderr,"loading wallet %s %u\n",strWalletFile.c_str(),(uint32_t)time(NULL));
-        FILE *fp;
-        if ( (fp= fopen(strWalletFile.c_str(),"rb")) != 0 )
-        {
-            komodo_prefetch(fp);
-            fclose(fp);
-        }
-    }
+
     //fprintf(stderr,"prefetched wallet %s %u\n",strWalletFile.c_str(),(uint32_t)time(NULL));
     DBErrors nLoadWalletRet = CWalletDB(strWalletFile,"cr+").LoadWallet(this);
     //fprintf(stderr,"loaded wallet %s %u\n",strWalletFile.c_str(),(uint32_t)time(NULL));

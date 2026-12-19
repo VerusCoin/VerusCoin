@@ -190,9 +190,10 @@ namespace {
     struct CBlockIndexWorkComparator
     {
         bool operator()(CBlockIndex *pa, CBlockIndex *pb) const {
-            // First sort by most total work, ...
-            if (pa->chainPower > pb->chainPower) return false;
-            if (pa->chainPower < pb->chainPower) return true;
+            // First sort by most total power, ...
+            int powerCompare = CChainPower::Compare(pa->chainPower, pb->chainPower);
+            if (powerCompare > 0) return false;
+            if (powerCompare < 0) return true;
 
             // ... then by earliest time received, ...
             if (pa->nSequenceId < pb->nSequenceId) return false;
@@ -2710,6 +2711,21 @@ CPrecheckTxContext &PrecheckTxContext()
     return precheckTxContext;
 }
 
+// set while VerifyDB reconnects blocks the chain has already accepted. every input of such a block is spent at the tip,
+// so each lookup is a block-store load, and the per-transaction budget would refuse what was valid when it connected.
+// read and written under cs_main
+static bool fReconnectingVerifiedBlocks = false;
+struct CReconnectVerifiedScope
+{
+    CReconnectVerifiedScope() { fReconnectingVerifiedBlocks = true; }
+    ~CReconnectVerifiedScope() { fReconnectingVerifiedBlocks = false; }
+};
+
+bool IsReconnectingVerifiedBlocks()
+{
+    return fReconnectingVerifiedBlocks;
+}
+
 // Resolves the output an input spends from the mempool or the UTXO set without loading the parent;
 // otherwise loads the parent from the block store, counting every attempt against the caller's budget.
 bool GetSpentOutput(const COutPoint &prevout, CTxOut &txOut, int &parentLoads, int maxParentLoads)
@@ -2731,7 +2747,7 @@ bool GetSpentOutput(const COutPoint &prevout, CTxOut &txOut, int &parentLoads, i
         txOut = coins->vout[prevout.n];
         return true;
     }
-    if (parentLoads++ >= maxParentLoads)
+    if (!fReconnectingVerifiedBlocks && parentLoads++ >= maxParentLoads)
     {
         return false;
     }
@@ -4192,7 +4208,9 @@ bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pin
     }
 
     SetMaxScriptElementSize(nHeight);
-    ConnectedChains.CheckOracleUpgrades(nHeight);
+
+    // the table as of the block this one is built on. in a normal connect that block is the tip
+    ConnectedChains.CheckOracleUpgrades(nHeight > 1 ? nHeight - 1 : nHeight);
 
     if (CConstVerusSolutionVector::GetVersionByHeight(nHeight) >= CActivationHeight::ACTIVATE_PBAAS)
     {
@@ -6057,6 +6075,9 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
                 }
                 if (isArbitrageOnly)
                 {
+                    // not offered back to the mempool, so nothing that spends it may stay there
+                    std::list<CTransaction> removed;
+                    mempool.remove(tx, removed, true);
                     continue;
                 }
                 if (!AcceptToMemoryPool(mempool, stateDummy, tx, true, true, NULL))
@@ -6073,6 +6094,8 @@ bool static DisconnectTip(CValidationState &state, const CChainParams& chainpara
             {
                 CTxHolder txh = CTxHolder(block.vtx[i], pindexDelete->GetHeight());
                 cheatList.Add(txh);
+                std::list<CTransaction> removed;
+                mempool.remove(tx, removed, true);
             }
         }
         if (sproutAnchorBeforeDisconnect != sproutAnchorAfterDisconnect) {
@@ -7997,7 +8020,6 @@ bool CheckDiskSpace(uint64_t nAdditionalBytes)
 
 FILE* OpenDiskFile(const CDiskBlockPos &pos, const char *prefix, bool fReadOnly)
 {
-    static int32_t didinit[64];
     if (pos.IsNull())
         return NULL;
     boost::filesystem::path path = GetBlockPosFilename(pos, prefix);
@@ -8008,11 +8030,6 @@ FILE* OpenDiskFile(const CDiskBlockPos &pos, const char *prefix, bool fReadOnly)
     if (!file) {
         LogPrintf("Unable to open file %s\n", path.string());
         return NULL;
-    }
-    if ( pos.nFile < sizeof(didinit)/sizeof(*didinit) && didinit[pos.nFile] == 0 && strcmp(prefix,(char *)"blk") == 0 )
-    {
-        komodo_prefetch(file);
-        didinit[pos.nFile] = 1;
     }
     if (pos.nPos) {
         if (fseek(file, pos.nPos, SEEK_SET)) {
@@ -8139,8 +8156,6 @@ bool static LoadBlockIndexDB()
         } else {
             pindex->nCachedBranchId = SPROUT_BRANCH_ID;
         }
-        if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && (pindex->nChainTx || pindex->pprev == NULL))
-            setBlockIndexCandidates.insert(pindex);
         if (pindex->nStatus & BLOCK_FAILED_MASK && (!pindexBestInvalid || pindex->chainPower > pindexBestInvalid->chainPower))
             pindexBestInvalid = pindex;
         if (pindex->pprev)
@@ -8253,10 +8268,21 @@ bool static LoadBlockIndexDB()
 
     // Load pointer to end of best chain
     BlockMap::iterator it = mapBlockIndex.find(pcoinsTip->GetBestBlock());
+    if (it != mapBlockIndex.end())
+        chainActive.SetTip(it->second);
+
+    BOOST_FOREACH(const PAIRTYPE(int, CBlockIndex*)& item, vSortedByHeight)
+    {
+        CBlockIndex* pindex = item.second;
+        if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && (pindex->nChainTx || pindex->pprev == NULL)) {
+            if (chainActive.Tip() == NULL || !setBlockIndexCandidates.value_comp()(pindex, chainActive.Tip())) {
+                setBlockIndexCandidates.insert(pindex);
+            }
+        }
+    }
+
     if (it == mapBlockIndex.end())
         return true;
-
-    chainActive.SetTip(it->second);
 
     // Set hashFinalSproutRoot for the end of best chain
     it->second->hashFinalSproutRoot = pcoinsTip->GetBestAnchor(SPROUT);
@@ -8378,6 +8404,7 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
 
     // check level 4: try reconnecting blocks
     if (nCheckLevel >= 4) {
+        CReconnectVerifiedScope reconnectScope;
         CBlockIndex *pindex = pindexState;
         while (pindex != chainActive.Tip()) {
             boost::this_thread::interruption_point();
@@ -8412,7 +8439,7 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
     // - BLOCK_ACTIVATES_UPGRADE is set only on blocks that activate upgrades.
     // - nCachedBranchId for each block matches what we expect.
     auto sufficientlyValidated = [&chainparams](const CBlockIndex* pindex) {
-        auto consensus = chainparams.GetConsensus();
+        const Consensus::Params& consensus = chainparams.GetConsensus();
         bool fFlagSet = pindex->nStatus & BLOCK_ACTIVATES_UPGRADE;
         bool fFlagExpected = IsActivationHeightForAnyUpgrade(pindex->GetHeight(), consensus);
         return fFlagSet == fFlagExpected &&
@@ -8547,7 +8574,9 @@ bool RewindBlockIndex(const CChainParams& chainparams, bool& clearWitnessCaches)
                 }
             }
         } else if (pindexIter->IsValid(BLOCK_VALID_TRANSACTIONS) && pindexIter->nChainTx) {
-            setBlockIndexCandidates.insert(pindexIter);
+            if (chainActive.Tip() == NULL || !setBlockIndexCandidates.value_comp()(pindexIter, chainActive.Tip())) {
+                setBlockIndexCandidates.insert(pindexIter);
+            }
         }
     }
 
@@ -9764,7 +9793,9 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv, 
         addrman.Add(vAddrOk, pfrom->addr, 2 * 60 * 60);
         if (vAddr.size() < 1000)
             pfrom->fGetAddr = false;
-        if (pfrom->fOneShot)
+
+        // a seed's first address message is its own address alone; the reply to getaddr is the one with more
+        if (pfrom->fOneShot && vAddr.size() > 1)
             pfrom->fDisconnect = true;
     }
 
@@ -10742,6 +10773,14 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         // Don't send anything until we get its version message
         if (pto->nVersion == 0)
             return true;
+
+        // a one-shot connection is made to fetch addresses. it is closed by the address reply (the addr handler), or
+        // here when ten times the mean address interval has passed without one
+        if (pto->fOneShot && GetTime() - pto->nTimeConnected > 10 * AVG_ADDRESS_BROADCAST_INTERVAL)
+        {
+            pto->fDisconnect = true;
+            return true;
+        }
 
         //
         // Message: ping

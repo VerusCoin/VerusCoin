@@ -2951,7 +2951,8 @@ bool PrecheckIdentityPrimary(const CTransaction &tx, int32_t outNum, CValidation
                                 // we just need to make sure we are in the range of the import
                                 if (cci.GetImportInfo(tx, height, i, ccx, sysCCI, sysCCIOut, importNotarization, notarizationOut, eOutStart, eOutEnd, reserveTransfers, state))
                                 {
-                                    if (eOutEnd == -1 || ((precheckData.importOutputsStart = eOutEnd + 1) + (precheckData.numImportOutputs = cci.numOutputs)) > tx.vout.size())
+                                    int64_t importOutputsEnd = (int64_t)(precheckData.importOutputsStart = eOutEnd + 1) + (int64_t)(precheckData.numImportOutputs = cci.numOutputs);
+                                    if (eOutEnd == -1 || importOutputsEnd < 0 || importOutputsEnd > (int64_t)tx.vout.size())
                                     {
                                         return state.Error("Invalid import on identity output transaction " + tx.GetHash().GetHex() + ":" + std::to_string(i));
                                     }

@@ -1490,7 +1490,8 @@ UniValue CRating::ToUniValue() const
         }
         if (!uniOut)
         {
-            ratingsMapUni.pushKV(EncodeDestination(CIdentityID(oneMapEntry.first)), HexBytes(&(oneMapEntry.second[0]), oneMapEntry.second.size()));
+            ratingsMapUni.pushKV(EncodeDestination(CIdentityID(oneMapEntry.first)),
+                                 (oneMapEntry.second.empty() ? std::string() : HexBytes(&(oneMapEntry.second[0]), oneMapEntry.second.size())));
         }
     }
     if (ratings.size())
@@ -1689,7 +1690,7 @@ template <typename Stream> UniValue CIdentity::VDXFDataToUniValue(Stream &ss, bo
             ss >> VARINT(version);
             ss >> COMPACTSIZE(objSize);
             ss >> vecVal;
-            objectUni = HexBytes(&(vecVal[0]), vecVal.size());
+            objectUni = vecVal.empty() ? std::string() : HexBytes(&(vecVal[0]), vecVal.size());
         }
         else if (checkVal == CVDXF_Data::CrossChainDataRefKey())
         {

@@ -55,7 +55,7 @@ int CCFulfillmentVisitor(CC *cc, struct CCVisitor visitor)
                     }
                 }
             }
-            cJSON_free(json);
+            cJSON_Delete(json);
         }
     }
     return 1;

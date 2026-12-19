@@ -437,19 +437,26 @@ void ProcessNewImports(const uint160 &sourceChainID, CPBaaSNotarization &lastCon
 
     if (processIndex)
     {
-        // if one spends the prior one, get the one that is not spent
-        for (auto &txidx : unspentOutputs)
         {
-            COptCCParams p;
-            if (txidx.second.script.IsPayToCryptoCondition(p) &&
-                p.IsValid() &&
-                p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
-                p.vData.size() &&
-                (lastCCI = CCrossChainImport(p.vData[0])).IsValid())
+            // if one spends the prior one, get the one that is not spent. the chainstate is authoritative: an index
+            // row whose output it does not hold unspent was left by a block that is no longer in the chain
+            LOCK(cs_main);
+            for (auto &txidx : unspentOutputs)
             {
-                found = true;
-                foundEntry = txidx;
-                break;
+                COptCCParams p;
+                const CCoins *importCoins = pcoinsTip->AccessCoins(txidx.first.txhash);
+                if (importCoins &&
+                    importCoins->IsAvailable(txidx.first.index) &&
+                    txidx.second.script.IsPayToCryptoCondition(p) &&
+                    p.IsValid() &&
+                    p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
+                    p.vData.size() &&
+                    (lastCCI = CCrossChainImport(p.vData[0])).IsValid())
+                {
+                    found = true;
+                    foundEntry = txidx;
+                    break;
+                }
             }
         }
 

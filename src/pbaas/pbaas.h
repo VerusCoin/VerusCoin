@@ -1014,7 +1014,7 @@ public:
     std::map<uint160, CUpgradeDescriptor> activeUpgradesByKey;
 
     LRUCache<uint160, std::tuple<uint32_t, uint256, CCurrencyDefinition>> currencyDefCache;  // protected by cs_main, so doesn't need sync
-    LRUCache<std::tuple<uint160, uint256, bool>, CCoinbaseCurrencyState> currencyStateCache; // cached currency states @ heights + updated flag
+    LRUCache<std::tuple<uint160, uint256, bool, bool>, CCoinbaseCurrencyState> currencyStateCache; // cached currency states @ heights + updated flag
 
     // make earned notarizations for one or more notary chains
     std::map<uint160, CNotarySystemInfo> notarySystems;
@@ -1254,7 +1254,8 @@ public:
                                                    int32_t fromHeight,
                                                    int32_t height,
                                                    int32_t curDefHeight,
-                                                   const std::vector<CReserveTransfer> &extraConversions=std::vector<CReserveTransfer>());
+                                                   const std::vector<CReserveTransfer> &extraConversions=std::vector<CReserveTransfer>(),
+                                                   int32_t asOfHeight=-1);
 
     CCoinbaseCurrencyState AddPendingConversions(CCurrencyDefinition &curDef,
                                                  const CPBaaSNotarization &currencyState,

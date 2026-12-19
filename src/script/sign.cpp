@@ -65,20 +65,6 @@ bool TransactionSignatureCreator::CreateSig(std::vector<unsigned char> &vchSig, 
             free(onesig);
             signatures.AddSignature(signature);
             vchSig = signatures.AsVector();
-
-
-            /*
-            printf("signatures: %s\n", signatures.ToUniValue().write().c_str());
-            CC *cc = (CC *)extraData;
-            if (!cc || cc_signTreeSecp256k1Msg32(cc, key.begin(), hash.begin()) == 0)
-                return false;
-            char *jsonCondStr = cc_conditionToJSONString(cc);
-            if (jsonCondStr)
-            {
-                printf("Signed condition: %s\n", jsonCondStr);
-                cJSON_free(jsonCondStr);
-            }
-            */
         }
         else
         {
@@ -1148,7 +1134,9 @@ bool DummySignatureCreator::CreateSig(
 {
     if (scriptCode.IsPayToCryptoCondition())
     {
-        vchSig = CCPartialSigVec(MakeCCcondOneSig(keyid));
+        CC *dummyCond = MakeCCcondOneSig(keyid);
+        vchSig = CCPartialSigVec(dummyCond);
+        cc_free(dummyCond);
     }
     else
     {

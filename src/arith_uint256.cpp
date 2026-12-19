@@ -99,7 +99,9 @@ base_uint<BITS>& base_uint<BITS>::operator/=(const base_uint& b)
             num -= div;
             pn[shift / 32] |= (1 << (shift & 31)); // set a bit of the result.
         }
-        div >>= 1; // shift back.
+        for (int i = 0; i < WIDTH - 1; i++) // shift back.
+            div.pn[i] = (div.pn[i] >> 1) | (div.pn[i + 1] << 31);
+        div.pn[WIDTH - 1] >>= 1;
         shift--;
     }
     // num now contains the remainder of the division.

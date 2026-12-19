@@ -1998,8 +1998,8 @@ public:
         IS_RESERVE_DEPOSIT=0x10,                // if reserve deposit?
         IS_EVAL_NONE=0x20,                      // If set, this is an EVAL_NONE output
         IS_COMMITMENT=0x40,                     // If set, this is an identity or advanced commitment
-        IS_IMPORT=0x80,                         // non-supplemental export
-        IS_EXPORT=0x100,                        // import
+        IS_IMPORT=0x80,                         // import
+        IS_EXPORT=0x100,                        // non-supplemental export
         IS_IDENTITY=0x200,                      // If set, this is an identity definition or update
         IS_IDENTITY_DEFINITION=0x400,           // If set, this is an identity definition
         IS_HIGH_FEE=0x800,                      // If set, this may have "absurdly high fees"

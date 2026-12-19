@@ -31,7 +31,7 @@ void CChain::SetTip(CBlockIndex *pindex) {
     for (int i = (vChain.size() - modCount); i < vChain.size(); i++)
     {
         // add this block to the Merkle Mountain Range
-        mmr.Add(vChain[i]->GetBlockMMRNode());
+        mmr.Add();
     }
 }
 

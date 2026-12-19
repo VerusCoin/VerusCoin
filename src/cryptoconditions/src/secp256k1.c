@@ -3,7 +3,7 @@
 #if __linux
 #include <sys/syscall.h>
 #elif defined(_WIN32) || defined(_WIN64)
-#include <windows.h> 
+#include <windows.h>
 #endif
 
 #include <unistd.h>
@@ -127,7 +127,7 @@ int secp256k1Verify(CC *cond, CCVisitor visitor) {
 
         sha256(cond->signature + SECP256K1_SIG_SIZE, SECP256K1_PK_SIZE, shaHash);
         hash160(shaHash, 32, ripemdHash);
-        
+
         // if hash is not a hash of the public key, return false
         if (!memcmp(cond->publicKey, ripemdHash, 20))
         {
@@ -213,15 +213,6 @@ static int secp256k1Sign(CC *cond, CCVisitor visitor) {
 
     bool pkHashMatch = 0;
 
-    /*
-    char *jsonCondStr = cc_conditionToJSONString(cond);
-    if (jsonCondStr)
-    {
-        printf("Ready to sign condition: %s\n", jsonCondStr);
-        cJSON_free(jsonCondStr);
-    }
-    */
-
     // if we don't match, check if it is a pkhash
     if (memcmp(cond->publicKey, signing->pk, SECP256K1_PK_SIZE))
     {
@@ -287,15 +278,6 @@ static int secp256k1Apply(CC *cond, CCVisitor visitor) {
     if (cond->type->typeId != CC_Secp256k1) return 1;
     struct SecP256k1ApplyData *apply = (struct SecP256k1ApplyData *)visitor.context;
 
-    /*
-    char *jsonCondStr = cc_conditionToJSONString(cond);
-    if (jsonCondStr)
-    {
-        printf("Ready to apply sig: %s\n", jsonCondStr);
-        cJSON_free(jsonCondStr);
-    }
-    */
-
     // if we match, add or replace the signature, if the signature is null, remove the signature
     int isPKHash = 0;
     if (!memcmp(cond->publicKey, apply->publicKey, SECP256K1_PK_SIZE) || ((isPKHash = cc_secp256k1IsPKHash(cond->publicKey)) && !memcmp(cond->publicKey, apply->pubkeyHash20, 20)))
@@ -323,15 +305,6 @@ static int secp256k1Apply(CC *cond, CCVisitor visitor) {
         return 1;
     }
 
-    /*
-    jsonCondStr = cc_conditionToJSONString(cond);
-    if (jsonCondStr)
-    {
-        printf("After signature: %s\n", jsonCondStr);
-        cJSON_free(jsonCondStr);
-    }
-    */
-
     apply->applyCount++;
     return 1;
 }
@@ -341,7 +314,7 @@ static int secp256k1Apply(CC *cond, CCVisitor visitor) {
  * sign a message with a private key, return true if the signature was accepted by at least one node
  */
 int cc_ApplySecp256k1Signature(const CC *cond, const unsigned char *publicKey, const unsigned char *pubkeyHash20, const unsigned char *signature) {
-    struct SecP256k1ApplyData ad = {publicKey, pubkeyHash20, signature, 0}; 
+    struct SecP256k1ApplyData ad = {publicKey, pubkeyHash20, signature, 0};
     CCVisitor visitor = {&secp256k1Apply, "", 0, &ad};
     cc_visit(cond, visitor);
     return ad.applyCount != 0;
@@ -375,35 +348,6 @@ int cc_signTreeSecp256k1Msg32(CC *cond, const unsigned char *privateKey, const u
 
     // sign
     CCSecp256k1SigningData signing = {publicKey, privateKey, 0};
-
-    /*
-    char *jsonCondStr = cc_conditionToJSONString(cond);
-    if (jsonCondStr)
-    {
-        printf("Ready to sign condition: %s\nusing privkey with pubkey: ", jsonCondStr);
-        for (int i = 0; i < SECP256K1_PK_SIZE; i++)
-        {
-            printf("%02X", *(signing.pk + i));
-        }
-        printf("\nand a pkhash value of: ");
-        // we will sign a node if either the keys match, or the node holds a KeyID of the public key followed by zeros, which is a sha256+ripemd hash of the contents
-        unsigned char *shaHash = calloc(1,32);
-        unsigned char *ripemdHash = calloc(1, 20);
-
-        sha256(signing.pk, SECP256K1_PK_SIZE, shaHash);
-        hash160(shaHash, 32, ripemdHash);
-        for (int i = 0; i < 20; i++)
-        {
-            printf("%02X", *(ripemdHash + i));
-        }
-        printf("\n");
-
-        free(shaHash);
-        free(ripemdHash);
-
-        cJSON_free(jsonCondStr);
-    }
-    */
 
     CCVisitor visitor = {&secp256k1Sign, msg32, 32, &signing};
     cc_visit(cond, visitor);
@@ -591,7 +535,7 @@ static Fulfillment_t *secp256k1ToPartialFulfillment(const CC *cond) {
         sec->signature.buf = NULL;
         sec->signature.size = 0;
     }
-    
+
     return ffill;
 }
 

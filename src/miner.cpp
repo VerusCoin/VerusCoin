@@ -4434,6 +4434,7 @@ void static VerusStaker(CWallet *pwallet)
 
 typedef bool (*minefunction)(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
 bool mine_verus_v2(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
+bool mine_verus_v2_lanes(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
 bool mine_verus_v2_port(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
 
 void static BitcoinMiner_noeq(CWallet *pwallet)
@@ -4716,7 +4717,7 @@ void static BitcoinMiner_noeq()
             verusclhasher &vclh = vh2->vclh;
             minefunction mine_verus;
 #if defined(ENABLE_VERUS_ISA)
-            mine_verus = IsCPUVerusOptimized() ? &mine_verus_v2 : &mine_verus_v2_port;
+            mine_verus = IsCPUVerusOptimized() ? &mine_verus_v2_lanes : &mine_verus_v2_port;
 #else
             mine_verus = &mine_verus_v2_port;
 #endif

@@ -49,6 +49,7 @@ int __cpuverusoptimized = 0x80;
 
 thread_local thread_specific_ptr verusclhasher_key;
 thread_local thread_specific_ptr verusclhasher_descr;
+thread_local thread_specific_ptr verusclhasher_lanes;
 
 #if defined(_WIN32)
 // attempt to workaround horrible mingw/gcc destructor bug on Windows, which passes garbage in the this pointer
@@ -62,6 +63,10 @@ thread_specific_ptr::~thread_specific_ptr() {
     if (verusclhasher_descr.ptr)
     {
         verusclhasher_descr.reset();
+    }
+    if (verusclhasher_lanes.ptr)
+    {
+        verusclhasher_lanes.reset();
     }
 }
 #endif // defined(_WIN32)

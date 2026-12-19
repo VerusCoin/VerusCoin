@@ -1377,6 +1377,9 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
     CCurrencyValueMap newPreConversionReservesIn;
     CCurrencyValueMap prelaunchReserveIn;
 
+    // the preconversions this export adds, for the minimum test at the launch decision
+    CCurrencyValueMap exportPreConversionsIn;
+
     if (improvedMinCheck)
     {
         if (IsPreLaunch() || (!IsPreLaunch() && !IsLaunchComplete()))
@@ -1475,6 +1478,7 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                 {
                     newPreConversionReservesIn += newReserveIn;
                     prelaunchReserveIn += newReserveIn;
+                    exportPreConversionsIn += newReserveIn;
                 }
             }
         }
@@ -1579,8 +1583,12 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                 // first time through is export, second is import, then we finish clearing the launch
                 // check if the chain is qualified to launch or should refund
                 CCurrencyValueMap minPreMap, fees;
+
+                // every preconversion is counted once: the reserves in of the exports before this one, which the state
+                // carries, plus this export's. under the improved check newPreConversionReservesIn already starts from
+                // the reserves in the state
                 CCurrencyValueMap preConvertedMap = (CCurrencyValueMap(destCurrency.currencies, newNotarization.currencyState.reserveIn) +
-                                                     newPreConversionReservesIn).CanonicalMap();
+                                                     (improvedMinCheck ? exportPreConversionsIn : newPreConversionReservesIn)).CanonicalMap();
 
                 if (destCurrency.minPreconvert.size() && destCurrency.minPreconvert.size() == destCurrency.currencies.size())
                 {

@@ -437,19 +437,26 @@ void ProcessNewImports(const uint160 &sourceChainID, CPBaaSNotarization &lastCon
 
     if (processIndex)
     {
-        // if one spends the prior one, get the one that is not spent
-        for (auto &txidx : unspentOutputs)
         {
-            COptCCParams p;
-            if (txidx.second.script.IsPayToCryptoCondition(p) &&
-                p.IsValid() &&
-                p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
-                p.vData.size() &&
-                (lastCCI = CCrossChainImport(p.vData[0])).IsValid())
+            // if one spends the prior one, get the one that is not spent. the chainstate is authoritative: an index
+            // row whose output it does not hold unspent was left by a block that is no longer in the chain
+            LOCK(cs_main);
+            for (auto &txidx : unspentOutputs)
             {
-                found = true;
-                foundEntry = txidx;
-                break;
+                COptCCParams p;
+                const CCoins *importCoins = pcoinsTip->AccessCoins(txidx.first.txhash);
+                if (importCoins &&
+                    importCoins->IsAvailable(txidx.first.index) &&
+                    txidx.second.script.IsPayToCryptoCondition(p) &&
+                    p.IsValid() &&
+                    p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
+                    p.vData.size() &&
+                    (lastCCI = CCrossChainImport(p.vData[0])).IsValid())
+                {
+                    found = true;
+                    foundEntry = txidx;
+                    break;
+                }
             }
         }
 
@@ -4427,6 +4434,7 @@ void static VerusStaker(CWallet *pwallet)
 
 typedef bool (*minefunction)(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
 bool mine_verus_v2(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
+bool mine_verus_v2_lanes(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
 bool mine_verus_v2_port(CBlockHeader &bh, CVerusHashV2bWriter &vhw, uint256 &finalHash, uint256 &target, uint64_t start, uint64_t *count);
 
 void static BitcoinMiner_noeq(CWallet *pwallet)
@@ -4709,7 +4717,7 @@ void static BitcoinMiner_noeq()
             verusclhasher &vclh = vh2->vclh;
             minefunction mine_verus;
 #if defined(ENABLE_VERUS_ISA)
-            mine_verus = IsCPUVerusOptimized() ? &mine_verus_v2 : &mine_verus_v2_port;
+            mine_verus = IsCPUVerusOptimized() ? &mine_verus_v2_lanes : &mine_verus_v2_port;
 #else
             mine_verus = &mine_verus_v2_port;
 #endif

@@ -207,8 +207,12 @@ UniValue generate(const UniValue& params, bool fHelp)
         throw JSONRPCError(RPC_METHOD_NOT_FOUND, "verusd compiled without wallet and -mineraddress not set");
 #endif
     }
+
     if (!Params().MineBlocksOnDemand())
         throw JSONRPCError(RPC_METHOD_NOT_FOUND, "This method can only be used on regtest");
+
+    if (fImporting || fReindex)
+        throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, "Blocks are not accepted while the node is reindexing or importing blocks");
 
     int nHeightStart = 0;
     int nHeightEnd = 0;
@@ -1115,6 +1119,9 @@ UniValue submitblock(const UniValue& params, bool fHelp)
             + HelpExampleCli("submitblock", "\"mydata\"")
             + HelpExampleRpc("submitblock", "\"mydata\"")
         );
+
+    if (fImporting || fReindex)
+        throw JSONRPCError(RPC_CLIENT_IN_INITIAL_DOWNLOAD, "Blocks are not accepted while the node is reindexing or importing blocks");
 
     CBlock block;
     try

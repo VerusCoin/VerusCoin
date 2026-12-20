@@ -51,11 +51,17 @@ void WaitForShutdown(boost::thread_group* threadGroup)
 {
     bool fShutdown = ShutdownRequested();
     int64_t curTimeSec = (GetTimeMillis() / 1000);
+    int64_t lastLongestChainMs = 0;
     // Tell the main threads to shutdown.
     while (!fShutdown)
     {
-        komodo_longestchain();
-        MilliSleep(20000);
+        // the peers' heights are scanned every 5 seconds. the scan takes cs_main once and once more for each peer
+        if (GetTimeMillis() - lastLongestChainMs >= 5000)
+        {
+            komodo_longestchain();
+            lastLongestChainMs = GetTimeMillis();
+        }
+        MilliSleep(200);
 
         // attempt to close any open offers every 5 minutes
         if (pwalletMain &&

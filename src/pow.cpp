@@ -224,9 +224,11 @@ unsigned int lwmaGetNextWorkRequired(const CBlockIndex* pindexLast, const CBlock
         t = N * k / 3;
 
     bnTmp = bnLimit;
-    nextTarget = t * sumTarget;
-    if (nextTarget > bnTmp)
+
+    if (sumTarget > 0 && arith_uint256((uint64_t)t) > bnTmp / sumTarget)
         nextTarget = bnTmp;
+    else
+        nextTarget = t * sumTarget;
 
     return nextTarget.GetCompact();
 }

@@ -297,9 +297,13 @@ std::string GetWarnings(const std::string& strFor);
 /** Retrieve a transaction (from memory pool, or from disk, if possible) */
 bool GetTransaction(const uint256 &hash, CTransaction &tx, const Consensus::Params& params, uint256 &hashBlock, bool fAllowSlow = false);
 bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock, bool fAllowSlow = false);
+
 // resolves the output an input spends from the mempool or the UTXO set, else from the block store,
 // counting every block-store attempt against parentLoads; requires cs_main
 bool GetSpentOutput(const COutPoint &prevout, CTxOut &txOut, int &parentLoads, int maxParentLoads);
+
+// true while VerifyDB reconnects blocks the chain has already accepted; requires cs_main
+bool IsReconnectingVerifiedBlocks();
 
 // per-transaction precheck state, reset by ContextualCheckTransaction before the output loop. One instance,
 // file-local in main.cpp, reached only through PrecheckTxContext(); every precheck pass runs under cs_main,

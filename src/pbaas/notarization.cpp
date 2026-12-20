@@ -1377,6 +1377,9 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
     CCurrencyValueMap newPreConversionReservesIn;
     CCurrencyValueMap prelaunchReserveIn;
 
+    // the preconversions this export adds, for the minimum test at the launch decision
+    CCurrencyValueMap exportPreConversionsIn;
+
     if (improvedMinCheck)
     {
         if (IsPreLaunch() || (!IsPreLaunch() && !IsLaunchComplete()))
@@ -1475,6 +1478,7 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                 {
                     newPreConversionReservesIn += newReserveIn;
                     prelaunchReserveIn += newReserveIn;
+                    exportPreConversionsIn += newReserveIn;
                 }
             }
         }
@@ -1552,7 +1556,7 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                         LogPrintf("%s: Invalid co-launch currency - likely corruption\n", __func__);
                         return false;
                     }
-                    coLaunchState = ConnectedChains.GetCurrencyState(coLaunchCurrency, notaHeight, true);
+                    coLaunchState = ConnectedChains.GetCurrencyState(coLaunchCurrency, notaHeight, 0, true);
 
                     if (!coLaunchState.IsValid())
                     {
@@ -1579,8 +1583,20 @@ bool CPBaaSNotarization::NextNotarizationInfo(const CCurrencyDefinition &sourceS
                 // first time through is export, second is import, then we finish clearing the launch
                 // check if the chain is qualified to launch or should refund
                 CCurrencyValueMap minPreMap, fees;
+
+                // every preconversion is counted once: the reserves in of the exports before this one, which the state
+                // carries, plus this export's. under the improved check newPreConversionReservesIn already starts from
+                // the reserves in the state
+
+                // exemption for the existing VRSCTEST testnet only
+                // TODO: this exemption condition can be removed once the first DeFi testnet is reset
+                // when removed, countOnce should be replaced with improvedMinCheck in the next statement.
+                bool countOnce = improvedMinCheck &&
+                                !(ConnectedChains.IsFirstDeFiVRSCTEST() &&
+                                    !IsAfterSecondBridgeCleanupWindowStarts(chainActive.ChainTimeAtOrBefore(notaHeight)));
+
                 CCurrencyValueMap preConvertedMap = (CCurrencyValueMap(destCurrency.currencies, newNotarization.currencyState.reserveIn) +
-                                                     newPreConversionReservesIn).CanonicalMap();
+                                                    (countOnce ? exportPreConversionsIn : newPreConversionReservesIn)).CanonicalMap();
 
                 if (destCurrency.minPreconvert.size() && destCurrency.minPreconvert.size() == destCurrency.currencies.size())
                 {
@@ -6093,8 +6109,6 @@ bool ProvePosBlock(uint32_t lastProofRootHeight, const CBlockIndex *pindex, CNot
 
         auto checkProof = posBlock.GetPartialTransactionProof(posBlock.vtx.back(), posBlock.vtx.size() - 1, std::vector<std::pair<uint16_t, uint16_t>>(), entropyHash);
 
-        assert(checkProof.txProof.proofSequence[0]->branchType != CMerkleBranchBase::BRANCH_BTC);
-
         uint256 txHash = checkProof.GetPartialTransaction(checkTx);
         uint256 merkleRoot = checkProof.CheckPartialTransaction(checkTx);
 
@@ -6584,32 +6598,37 @@ bool CPBaaSNotarization::CreateEarnedNotarization(const CRPCChainData &externalS
 
                 // now, ensure that it follows all notarizationmodulo and alternate stake/work rules,
                 // or remove it from the valid set before testing
-                CBlockIndex *pCurNotarizationIndex = mapBlockIndex[txes[unchallengedForks[j][k]].second];
-                CBlockIndex *pPriorNotarizationIndex = mapBlockIndex[txes[unchallengedForks[j][k - 1]].second];
+                // the block index map is read under its lock: the miner calls this function without cs_main, and a
+                // header arriving from a peer inserts into the map under it. an entry, once in the map, stays
+                CBlockIndex *pCurNotarizationIndex, *pPriorNotarizationIndex, *pConfirmedNotarizationIndex;
+                uint32_t nCount = unchallengedForks[j].size() ? k - 1 : 0;
+                {
+                    LOCK(cs_main);
+                    pCurNotarizationIndex = mapBlockIndex[txes[unchallengedForks[j][k]].second];
+                    pPriorNotarizationIndex = mapBlockIndex[txes[unchallengedForks[j][k - 1]].second];
+                    pConfirmedNotarizationIndex = mapBlockIndex[txes[0].second];
+                    if (forceReset)
+                    {
+                        nCount = 0;
+                        for (int l = 1; l < k; l++)
+                        {
+                            auto it = mapBlockIndex.find(txes[unchallengedForks[j][l]].second);
+                            if (it != mapBlockIndex.end() &&
+                                (it->second->nTime < resetTime ||
+                                 it->second->GetHeight() < resetHeight))
+                            {
+                                continue;
+                            }
+                            nCount++;
+                        }
+                    }
+                }
                 if (pCurNotarizationIndex->GetHeight() > CPBaaSNotarization::BlocksBeforeAlternateStakeEnforcement() &&
                     pCurNotarizationIndex->IsVerusPOSBlock() == pPriorNotarizationIndex->IsVerusPOSBlock())
                 {
                     validIndexSet.erase(unchallengedForks[j][k]);
                 }
 
-                CBlockIndex *pConfirmedNotarizationIndex = mapBlockIndex[txes[0].second];
-
-                uint32_t nCount = unchallengedForks[j].size() ? k - 1 : 0;
-                if (forceReset)
-                {
-                    nCount = 0;
-                    for (int l = 1; l < k; l++)
-                    {
-                        auto it = mapBlockIndex.find(txes[unchallengedForks[j][l]].second);
-                        if (it != mapBlockIndex.end() &&
-                            (mapBlockIndex[txes[unchallengedForks[j][l]].second]->nTime < resetTime ||
-                             mapBlockIndex[txes[unchallengedForks[j][l]].second]->GetHeight() < resetHeight))
-                        {
-                            continue;
-                        }
-                        nCount++;
-                    }
-                }
                 uint32_t adjustedNotarizationModulo = CPBaaSNotarization::GetAdjustedNotarizationModulo(ConnectedChains.ThisChain().blockNotarizationModulo,
                                                                                   std::max((uint32_t)pConfirmedNotarizationIndex->GetHeight(), resetHeight),
                                                                                   pCurNotarizationIndex->GetHeight(),
@@ -10884,6 +10903,7 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
         (strTxId = uni_get_str(result)).empty() ||
         !IsHex(strTxId))
     {
+        LogPrint("notarization", "%s: submission to %s refused: %s\n", __func__, externalSystem.chainDefinition.name.c_str(), error.isNull() ? result.write().c_str() : error.write().c_str());
         return retVal;
     }
     // store the transaction ID and accepted notariation to prevent redundant submits
@@ -11966,16 +11986,21 @@ bool PreCheckAcceptedOrEarnedNotarization(const CTransaction &tx, int32_t outNum
                 if (currentNotarization.IsDefinitionNotarization() && currencyOnChain)
                 {
                     bool onChain = true;
-                    if (IsVerusActive() && currentNotarization.currencyID == ASSETCHAINS_CHAINID)
+                    CCurrencyDefinition onChainDef;
+                    int32_t chainDefHeight = 0;
+                    bool indexedDef = GetCurrencyDefinition(currentNotarization.currencyID, onChainDef, &chainDefHeight);
+                    if (IsVerusActive() && currentNotarization.currencyID == ASSETCHAINS_CHAINID && (!indexedDef || !chainDefHeight))
                     {
-                        CCurrencyDefinition onChainDef;
-                        int32_t chainDefHeight = 0;
-                        if (!GetCurrencyDefinition(currentNotarization.currencyID, onChainDef, &chainDefHeight) ||
-                            !chainDefHeight)
-                        {
-                            onChain = false;
-                        }
+                        onChain = false;
                     }
+                    // a currency the chain already defines is one defined by a block below this one. a definition the
+                    // index holds at this height or above is the one this block carries, seen because the block is
+                    // being reconnected below the tip
+                    else if (indexedDef && chainDefHeight > 0 && (uint32_t)chainDefHeight >= height)
+                    {
+                        onChain = false;
+                    }
+
                     if (onChain)
                     {
                         return state.Error("Definition notarization for a currency the chain already defines");
@@ -12566,23 +12591,23 @@ bool PreCheckNotaryEvidence(const CTransaction &tx, int32_t outNum, CValidationS
 
     bool inSync = height <= (chainActive.Height() + 1);
 
+    for (auto oneRef : currentEvidence.evidence.chainObjects)
+    {
+        if (oneRef->objectType != CHAINOBJ_NOTARYSIGNATURE)
+        {
+            continue;
+        }
+        const CNotarySignature &rawSig = ((CChainObject<CNotarySignature> *)oneRef)->object;
+        if (!rawSig.IsValid() || rawSig.systemID != currentEvidence.systemID || rawSig.output != currentEvidence.output)
+        {
+            return state.Error("Mislabeled signature block: " + rawSig.ToUniValue().write(1,2));
+        }
+    }
+
     // if this is notary evidence, it must reference a notarization and be a confirmation signed by a notary, or a rejection that may either be signed
     // or provide proof of a more powerful chain
     if (currentEvidence.type == currentEvidence.TYPE_NOTARY_EVIDENCE)
     {
-        for (auto oneRef : currentEvidence.evidence.chainObjects)
-        {
-            if (oneRef->objectType != CHAINOBJ_NOTARYSIGNATURE)
-            {
-                continue;
-            }
-            const CNotarySignature &rawSig = ((CChainObject<CNotarySignature> *)oneRef)->object;
-            if (!rawSig.IsValid() || rawSig.systemID != currentEvidence.systemID || rawSig.output != currentEvidence.output)
-            {
-                return state.Error("Mislabeled signature block: " + rawSig.ToUniValue().write(1,2));
-            }
-        }
-
         // get notarization
         CTransaction outputTx;
         uint256 blockHash;

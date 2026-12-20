@@ -4555,6 +4555,14 @@ bool CReserveTransfer::GetTxOut(const CCurrencyDefinition &sourceSystem,
             uint32_t idCollisionHeightOut = 0;
             CTxIn idCollisionTxIn;
             CIdentity preexistingID = CIdentity::LookupIdentity(importedID.GetID(), height, &idCollisionHeightOut, &idCollisionTxIn);
+
+              // an identity that the transaction being validated made is not one that existed before it. the index holds it
+              // when that transaction's block is reconnected below the tip. what existed before is the one at the height below
+            if (preexistingID.IsValid() && height > 1 && !existingTxHash.IsNull() && idCollisionTxIn.prevout.hash == existingTxHash)
+            {
+                preexistingID = CIdentity::LookupIdentity(importedID.GetID(), height - 1, &idCollisionHeightOut, &idCollisionTxIn);
+            }
+
             // if it's valid and not just us, it's a collision
             if (preexistingID.IsValid() &&
                 (boost::to_lower_copy(importedID.name) != boost::to_lower_copy(preexistingID.name) ||

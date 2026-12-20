@@ -517,6 +517,11 @@ bool PrecheckCrossChainImport(const CTransaction &tx, int32_t outNum, CValidatio
         ::AsVector(cci) == p.vData[0] &&
         cci.GetImportInfo(tx, height, outNum, ccx, sysCCI, sysOutNum, notarization, notarizationOut, evidenceOutStart, evidenceOutEnd, reserveTransfers, state))
     {
+        if (!tx.vShieldedSpend.empty() || !tx.vShieldedOutput.empty() || !tx.vJoinSplit.empty())
+        {
+            return state.Error("Import transaction with shielded inputs or outputs: " + cci.ToUniValue().write(1,2));
+        }
+
         // ensure inactive field is empty
         if (!cci.totalReserveOutMap.valueMap.empty())
         {
@@ -1691,6 +1696,13 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
         }
 
         CCrossChainExport ccxp = CCrossChainExport(tx.vout[primaryExportOut].scriptPubKey);
+        // a definition's transaction starts export threads and continues none. no builder puts a system thread export
+        // beside a definition export, and the last export of a system's thread is spent only by an export the other
+        // system imports
+        if (ccxp.IsChainDefinition())
+        {
+            return state.Error("System thread export beside a definition export");
+        }
 
         // a system thread export carries its destination system's own thread: it names that system as its currency, the
         // system is another chain or gateway, and the primary beside it exports a currency other than that system
@@ -1756,6 +1768,17 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
             return true;
         }
         return state.Error("Invalid system thread export");
+    }
+
+    // every export to a gateway that is not a PBaaS chain goes to the gateway's own currency. a currency mapped to
+    // such a gateway has no export thread of its own: nothing imports one, and an export to it would have to carry,
+    // and so spend, the gateway's system thread
+    if (ccx.destCurrencyID != ccx.destSystemID &&
+        destSystem.IsValid() &&
+        destSystem.IsGateway() &&
+        !destSystem.IsPBaaSChain())
+    {
+        return state.Error("Export to a currency on a gateway other than the gateway itself");
     }
 
     // an export to a currency on another system, other than that system's own currency, carries the system's thread
@@ -2413,6 +2436,12 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
                 return state.Error("Invalid export source system or destination currency");
             }
 
+            // tested before the derivation below uses the height
+            if (notarization.notarizationHeight != ccx.sourceHeightEnd)
+            {
+                return state.Error("Export notarization flags or height do not match the notarization derived from the prior one");
+            }
+
             uint256 transferHash;
             CPBaaSNotarization checkNotarization;
             std::vector<CTxOut> outputs;
@@ -2530,6 +2559,25 @@ bool PrecheckCrossChainExport(const CTransaction &tx, int32_t outNum, CValidatio
 
                 CCoinsViewMemPool viewMemPool(pcoinsTip, mempool);
                 view.SetBackend(viewMemPool);
+
+                // when this block is reconnected below the tip, the coin set no longer holds the outputs this
+                // transaction spent. they are read back, so the fees are the ones the transaction paid
+                for (auto &oneIn : tx.vin)
+                {
+                    const CCoins *inCoins = view.AccessCoins(oneIn.prevout.hash);
+                    CTxOut spentOut;
+                    if (!(inCoins && inCoins->IsAvailable(oneIn.prevout.n)) &&
+                        GetSpentOutput(oneIn.prevout, spentOut, PrecheckTxContext().parentLoads, MAX_PRECHECK_PARENT_LOADS))
+                    {
+                        CCoinsModifier modCoins = view.ModifyCoins(oneIn.prevout.hash);
+                        if (modCoins->vout.size() <= oneIn.prevout.n)
+                        {
+                            modCoins->vout.resize(oneIn.prevout.n + 1);
+                        }
+                        modCoins->vout[oneIn.prevout.n] = spentOut;
+                    }
+                }
+
                 CReserveTransactionDescriptor rtxd(tx, view, height);
                 CCurrencyValueMap totalFees = rtxd.ReserveFees();
                 totalFees.valueMap[ASSETCHAINS_CHAINID] = rtxd.NativeFees();
@@ -5132,6 +5180,10 @@ bool PrecheckCurrencyDefinition(const CTransaction &tx, int32_t outNum, CValidat
                         {
                             return state.Error("Invalid reserve currency");
                         }
+                        if (oneReserveCur.IsNFTToken())
+                        {
+                            return state.Error("Tokenized ID control tokens (NFTs) may not yet be used as reserve currencies in a basket");
+                        }
                         if (oneReserveCur.launchSystemID == ASSETCHAINS_CHAINID)
                         {
                             std::tuple<uint32_t, CUTXORef, CPBaaSNotarization> lastNotarization =
@@ -6219,7 +6271,9 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
         CCurrencyValueMap newPreConversionReservesIn = rt.TotalCurrencyOut();
         CCurrencyValueMap feeConversionPrices;
 
-        if (importState.IsPrelaunch())
+        // a system that notarizes this chain is launched by definition. its state here is what a block producer copied
+        // from its own daemon into an earned notarization, which nothing on this chain proves
+        if (importState.IsPrelaunch() && !ConnectedChains.NotarySystems().count(importState.GetID()))
         {
             if (!haveFullChain)
             {
@@ -8252,7 +8306,8 @@ CCoinbaseCurrencyState CConnectedChains::AddPrelaunchConversions(CCurrencyDefini
                                                                  int32_t fromHeight,
                                                                  int32_t height,
                                                                  int32_t curDefHeight,
-                                                                 const std::vector<CReserveTransfer> &extraConversions)
+                                                                 const std::vector<CReserveTransfer> &extraConversions,
+                                                                 int32_t asOfHeight)
 {
     CCoinbaseCurrencyState currencyState = _currencyState;
     bool firstUpdate = fromHeight <= curDefHeight;
@@ -8285,14 +8340,105 @@ CCoinbaseCurrencyState CConnectedChains::AddPrelaunchConversions(CCurrencyDefini
 
     if (GetUnspentChainTransfers(unspentTransfers, curDef.GetID()))
     {
-        std::vector<CReserveTransfer> transfers = extraConversions;
+        // the pending transfers as of the height asked: mined at or below it and before the start block, and not
+        // spent by any block at or below it. the unspent index has the ones still unspent now. below the tip, the
+        // ones an export has spent since are read back from that export's inputs. all are processed in the unspent
+        // index's order (currency key, transaction hash, output number in its stored byte order), so the state for
+        // a height is the same whenever and on whichever node it is computed
+        uint32_t untilHeight = std::min((uint32_t)height, curDef.startBlock - 1);
+        auto pendingOrder = [](const uint160 &destCID, const COutPoint &outPoint) {
+            uint32_t n = outPoint.n;
+            return std::make_tuple(destCID, outPoint.hash, (uint32_t)(((n & 0xff) << 24) | ((n & 0xff00) << 8) | ((n >> 8) & 0xff00) | (n >> 24)));
+        };
+        std::map<std::tuple<uint160, uint256, uint32_t>, CReserveTransfer> pendingTransfers;
         for (auto &oneTransfer : unspentTransfers)
         {
-            if (std::get<0>(oneTransfer.second) < curDef.startBlock)
+            if (std::get<0>(oneTransfer.second) < curDef.startBlock && std::get<0>(oneTransfer.second) <= untilHeight)
             {
-                transfers.push_back(std::get<2>(oneTransfer.second));
+                pendingTransfers.insert(std::make_pair(pendingOrder(oneTransfer.first, std::get<1>(oneTransfer.second).txIn.prevout), std::get<2>(oneTransfer.second)));
             }
         }
+        {
+            LOCK(cs_main);
+            std::vector<CAddressIndexDbEntry> laterExports;
+            if (asOfHeight >= 0 &&
+                asOfHeight < chainActive.Height() &&
+                GetAddressIndex(CCrossChainRPCData::GetConditionID(curDef.GetID(), CCrossChainExport::CurrencyExportKey()),
+                                CScript::P2IDX,
+                                laterExports,
+                                asOfHeight + 1,
+                                chainActive.Height()))
+            {
+                for (auto &idx : laterExports)
+                {
+                    // the index holds the active chain only, so the export is read and used as it is
+                    CTransaction exportTx;
+                    uint256 exportBlkHash;
+                    CCrossChainExport laterCCX;
+                    if (idx.first.spending ||
+                        !myGetTransaction(idx.first.txhash, exportTx, exportBlkHash, false) ||
+                        idx.first.index >= exportTx.vout.size() ||
+                        !(laterCCX = CCrossChainExport(exportTx.vout[idx.first.index].scriptPubKey)).IsValid() ||
+                        laterCCX.IsSystemThreadExport() ||
+                        laterCCX.IsSupplemental() ||
+                        laterCCX.sourceSystemID != ASSETCHAINS_CHAINID ||
+                        laterCCX.sourceHeightStart < 1 ||
+                        laterCCX.sourceHeightStart > untilHeight)
+                    {
+                        continue;
+                    }
+                    bool haveExportTransfers = false;
+                    if (laterCCX.sourceHeightEnd <= untilHeight && laterCCX.firstInput >= 0)
+                    {
+                        // every transfer of this export was mined at or below the height asked. GetExportInfo returns
+                        // them one for each transfer input, in input order, from the entry the export's own check
+                        // stored when its block connected
+                        int primaryOut;
+                        int32_t nextOut;
+                        CPBaaSNotarization exportNotarization;
+                        std::vector<CReserveTransfer> exportTransfers;
+                        if (laterCCX.GetExportInfo(exportTx, idx.first.index, primaryOut, nextOut, exportNotarization, exportTransfers) &&
+                            exportTransfers.size() == (size_t)laterCCX.numInputs &&
+                            (laterCCX.firstInput + laterCCX.numInputs) <= (int32_t)exportTx.vin.size())
+                        {
+                            haveExportTransfers = true;
+                            for (int i = 0; i < laterCCX.numInputs; i++)
+                            {
+                                if (exportTransfers[i].GetImportCurrency() == curDef.GetID())
+                                {
+                                    pendingTransfers.insert(std::make_pair(pendingOrder(exportTransfers[i].GetImportCurrency(), exportTx.vin[laterCCX.firstInput + i].prevout), exportTransfers[i]));
+                                }
+                            }
+                        }
+                    }
+                    if (!haveExportTransfers)
+                    {
+                        // the export's range runs past the height asked (or its transfers could not be read above), so
+                        // they are read by the height each was mined at: the transfers in its range, up to the height
+                        // asked, that no block below the export's had spent
+                        std::multimap<std::pair<uint32_t, uint160>, std::pair<CInputDescriptor, CReserveTransfer>> exported;
+                        if (GetChainTransfersUnspentBy(exported,
+                                                       curDef.GetID(),
+                                                       laterCCX.sourceHeightStart,
+                                                       std::min(laterCCX.sourceHeightEnd, untilHeight),
+                                                       idx.first.blockHeight,
+                                                       idx.first.txhash))
+                        {
+                            for (auto &oneExported : exported)
+                            {
+                                pendingTransfers.insert(std::make_pair(pendingOrder(oneExported.first.second, oneExported.second.first.txIn.prevout), oneExported.second.second));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::vector<CReserveTransfer> transfers = extraConversions;
+        for (auto &onePending : pendingTransfers)
+        {
+            transfers.push_back(onePending.second);
+        }
+
         uint256 transferHash;
         CPBaaSNotarization newNotarization;
         std::vector<CTxOut> importOutputs;
@@ -8404,15 +8550,24 @@ CCoinbaseCurrencyState CConnectedChains::GetCurrencyState(CCurrencyDefinition &c
     uint160 chainID = curDef.GetID();
     CCoinbaseCurrencyState currencyState;
 
-    bool setCache = true;
+    // a state is cached for a block of the chain or for the block that would follow the tip, never for a height
+    // further ahead. the two share the tip's block hash and are different states: a prelaunch state for the next
+    // block can carry the start block's launch decision. the key says which of the two it is
+    int32_t tipHeight = chainActive.Height();
+    bool forNextBlock = height == tipHeight + 1;
+    bool setCache = height <= tipHeight + 1;
 
     CBlockIndex *pCurIndex = chainActive.ChainIndexAtOrBefore(height);
     uint256 blockHash = pCurIndex ? pCurIndex->GetBlockHash() : uint256();
-    currencyState = currencyStateCache.Get({chainID, blockHash, loadPendingTransfers});
-    if (currencyState.IsValid())
+    if (setCache)
     {
-        return currencyState;
+        currencyState = currencyStateCache.Get({chainID, blockHash, loadPendingTransfers, forNextBlock});
+        if (currencyState.IsValid())
+        {
+            return currencyState;
+        }
     }
+
     std::vector<CAddressIndexDbEntry> notarizationIndex;
 
     if ((IsVerusActive() || height == 0) && chainID == ASSETCHAINS_CHAINID)
@@ -8459,7 +8614,9 @@ CCoinbaseCurrencyState CConnectedChains::GetCurrencyState(CCurrencyDefinition &c
                                                         notarization.IsValid() && !notarization.IsDefinitionNotarization() ?
                                                             notarization.notarizationHeight + 1 : curDefHeight,
                                                         std::min((uint32_t)height, curDef.startBlock - 1),
-                                                        curDefHeight);
+                                                        curDefHeight,
+                                                        std::vector<CReserveTransfer>(),
+                                                        height);
             }
         }
     }
@@ -8468,7 +8625,18 @@ CCoinbaseCurrencyState CConnectedChains::GetCurrencyState(CCurrencyDefinition &c
         // we need to get the currency state of a currency not on this chain, so we first get the chain's notarization and see if
         // it is there. if not, look for the latest confirmed notarization and return that
         CChainNotarizationData cnd;
-        if (GetNotarizationData(curDef.systemID, cnd) && cnd.IsConfirmed() && cnd.vtx[cnd.lastConfirmed].second.currencyStates.count(chainID))
+        CCurrencyDefinition minedDef;
+        int32_t minedDefHeight = 0;
+        // the notarization data read below is the tip's. when VerifyDB reconnects the block that defines this currency,
+        // the definition's precheck asks for the state below that block, where the currency had no notarization. the
+        // answer is the one given when the block connected
+        if (IsReconnectingVerifiedBlocks() &&
+            GetCurrencyDefinition(chainID, minedDef, &minedDefHeight, false) &&
+            minedDefHeight > height)
+        {
+            currencyState = GetInitialCurrencyState(curDef);
+        }
+        else if (GetNotarizationData(curDef.systemID, cnd) && cnd.IsConfirmed() && cnd.vtx[cnd.lastConfirmed].second.currencyStates.count(chainID))
         {
             currencyState = cnd.vtx[cnd.lastConfirmed].second.currencyStates[chainID];
         }
@@ -8580,7 +8748,7 @@ CCoinbaseCurrencyState CConnectedChains::GetCurrencyState(CCurrencyDefinition &c
     }
     if (setCache && currencyState.IsValid())
     {
-        currencyStateCache.Put({chainID, blockHash, loadPendingTransfers}, currencyState);
+        currencyStateCache.Put({chainID, blockHash, loadPendingTransfers, forNextBlock}, currencyState);
     }
     return currencyState;
 }
@@ -13356,7 +13524,10 @@ GetPendingExports(const CCurrencyDefinition &sourceChain,
             for (auto &txidx : unspentOutputs)
             {
                 COptCCParams p;
-                if (txidx.second.script.IsPayToCryptoCondition(p) &&
+                const CCoins *importCoins = pcoinsTip->AccessCoins(txidx.first.txhash);
+                if (importCoins &&
+                    importCoins->IsAvailable(txidx.first.index) &&
+                    txidx.second.script.IsPayToCryptoCondition(p) &&
                     p.IsValid() &&
                     p.evalCode == EVAL_CROSSCHAIN_IMPORT &&
                     p.vData.size() &&

@@ -16,7 +16,6 @@
 #include "sync.h"
 #include "komodo_structs.h"
 
-void komodo_prefetch(FILE *fp);
 uint32_t komodo_heightstamp(int32_t height);
 void komodo_init(int32_t height);
 char *komodo_issuemethod(char *userpass,char *method,char *params,uint16_t port);

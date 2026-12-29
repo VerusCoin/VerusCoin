@@ -182,7 +182,9 @@ bool ValidateStakeTransaction(const CCurrencyDefinition &sourceChain, const CTra
             }
 
             BlockMap::const_iterator it = mapBlockIndex.find(blkHash);
-            if (it != mapBlockIndex.end() && (pindex = it->second) != NULL && chainActive.Contains(pindex))
+            // the target height is a block height: the version and epoch lookups below take it as a signed value
+            if (stakeParams.blkHeight <= 0x7fffffff &&
+                it != mapBlockIndex.end() && (pindex = it->second) != NULL && chainActive.Contains(pindex))
             {
                 std::vector<std::vector<unsigned char>> vAddr = std::vector<std::vector<unsigned char>>();
                 bool extendedStake = CConstVerusSolutionVector::GetVersionByHeight(stakeParams.blkHeight) >= CActivationHeight::ACTIVATE_EXTENDEDSTAKE;

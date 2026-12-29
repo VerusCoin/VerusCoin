@@ -2534,17 +2534,53 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                       mempool.getAddressIndex(addresses, results) &&
                       results.size()))
                 {
+                    // a rejected finalization is fee exempt only through declared evidence inputs, which the builder does not
+                    // use, so a transaction that carries one is funded like one that has no inputs of its own
+                    auto paysOwnFee = [](const CMutableTransaction &mtx)
+                    {
+                        for (auto &oneOut : mtx.vout)
+                        {
+                            COptCCParams finP;
+                            CObjectFinalization oneOF;
+                            if (oneOut.scriptPubKey.IsPayToCryptoCondition(finP) &&
+                                finP.IsValid() &&
+                                finP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                                finP.vData.size() &&
+                                (oneOF = CObjectFinalization(finP.vData[0])).IsValid() &&
+                                oneOF.IsRejected() &&
+                                !oneOF.evidenceInputs.size())
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
                     for (int i = 0; i < notarizationBuilders.size(); i++)
                     {
                         auto &notarizationBuilder = notarizationBuilders[i];
 
-                        if (!notarizationBuilder.mtx.vin.size())
+                        if (!notarizationBuilder.mtx.vin.size() || paysOwnFee(notarizationBuilder.mtx))
                         {
                             bool success = false;
                             CCurrencyValueMap reserveValueOut;
                             CAmount nativeValueOut = 0;
                             // get a native currency input capable of paying a fee, and make our notary ID the change address
                             std::set<std::pair<const CWalletTx *, unsigned int>> setCoinsRet;
+
+                            // a transaction with inputs of its own is funded only for a rejected finalization, and pays the
+                            // ordinary floor, which counts its outputs and the size of its evidence. the change output is
+                            // part of what is priced
+                            CAmount notaryTxFee = CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE;
+                            if (notarizationBuilder.mtx.vin.size())
+                            {
+                                LOCK(cs_main);
+                                CMutableTransaction feeProbe = notarizationBuilder.mtx;
+                                feeProbe.vout.push_back(CTxOut(0, GetScriptForDestination(CTxDestination(VERUS_NOTARYID))));
+                                CValidationState feeState;
+                                notaryTxFee = std::max(notaryTxFee, GetMinRelayFeeByOutputs(CTransaction(feeProbe), feeState, 0));
+                            }
+
                             {
                                 LOCK2(cs_main, pwalletMain->cs_wallet);
                                 std::vector<COutput> vCoins;
@@ -2552,8 +2588,8 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                                 if (IsVerusActive())
                                 {
                                     CCurrencyValueMap totalTxFees;
-                                    totalTxFees.valueMap[ASSETCHAINS_CHAINID] = CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE;
-                                    nativeValueOut = CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE;
+                                    totalTxFees.valueMap[ASSETCHAINS_CHAINID] = notaryTxFee;
+                                    nativeValueOut = notaryTxFee;
                                     pwalletMain->AvailableReserveCoins(vCoins,
                                                                     false,
                                                                     nullptr,
@@ -2562,15 +2598,15 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                                                                     &notaryDest,
                                                                     &totalTxFees,
                                                                     false);
-                                    success = pwalletMain->SelectCoinsMinConf(CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE, 0, 0, vCoins, setCoinsRet, nativeValueOut);
-                                    notarizationBuilder.SetFee(CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE);
+                                    success = pwalletMain->SelectCoinsMinConf(notaryTxFee, 0, 0, vCoins, setCoinsRet, nativeValueOut);
+                                    notarizationBuilder.SetFee(notaryTxFee);
                                 }
                                 else
                                 {
                                     // first try to pay with native currency, then the notary chain's currency
                                     CCurrencyValueMap totalTxFees({notaryChain.chainDefinition.GetID(), ASSETCHAINS_CHAINID},
-                                                                   {CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE, CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE});
-                                    nativeValueOut = CPBaaSNotarization::DEFAULT_NOTARIZATION_FEE;
+                                                                   {notaryTxFee, notaryTxFee});
+                                    nativeValueOut = notaryTxFee;
                                     notarizationBuilder.SetReserveFee(CCurrencyValueMap());
                                     notarizationBuilder.SetFee(nativeValueOut);
                                     pwalletMain->AvailableReserveCoins(vCoins,
@@ -2617,6 +2653,13 @@ CBlockTemplate* CreateNewBlock(const CChainParams& chainparams, const std::vecto
                                                                             oneInput.first->vout[oneInput.second].scriptPubKey,
                                                                             oneInput.first->vout[oneInput.second].nValue);
                                 }
+                                notarizationBuilder.SendChangeTo(CTxDestination(VERUS_NOTARYID));
+                            }
+                            else if (notarizationBuilder.mtx.vin.size())
+                            {
+                                // nothing at the notary identity to pay with: built unpaid, as before, for a block of our own
+                                notarizationBuilder.SetFee(0);
+                                notarizationBuilder.SetReserveFee(CCurrencyValueMap());
                                 notarizationBuilder.SendChangeTo(CTxDestination(VERUS_NOTARYID));
                             }
                         }

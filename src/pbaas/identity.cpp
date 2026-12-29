@@ -2588,7 +2588,6 @@ bool VerifyIdentityOutput(const CTransaction &tx, int32_t outNum, const CIdentit
                         CCcontract_info CC;
                         CCcontract_info *cp;
 
-                        // make a currency definition
                         cp = CCinit(&CC, EVAL_IDENTITY_RECOVER);
                         CTxDestination recoverDest(CPubKey(ParseHex(CC.CChexstr)).GetID());
 

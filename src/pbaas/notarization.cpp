@@ -333,7 +333,8 @@ CIdentitySignature::ESignatureVerification CNotaryEvidence::SignRejected(const s
                                                                          const CIdentityID &signWithID,
                                                                          uint32_t height,
                                                                          CCurrencyDefinition::EHashTypes hashType,
-                                                                         CNotaryEvidence *pNewSignatureEvidence)
+                                                                         CNotaryEvidence *pNewSignatureEvidence,
+                                                                         uint32_t identityHeight)
 {
     if (!notarySet.count(signWithID))
     {
@@ -392,10 +393,9 @@ CIdentitySignature::ESignatureVerification CNotaryEvidence::SignRejected(const s
         return CIdentitySignature::ESignatureVerification::SIGNATURE_INVALID;
     }
 
-    // all signatures present for this ID are correct, so we recover all pub keys and IDs,
-    // then see if we have any of the keys in our wallet that are in the ID and have not already
-    // signed
-    CIdentity sigIdentity = CIdentity::LookupIdentity(signWithID, height);
+    // a signature is checked against the identity as it is at the height of the check, whatever height the signature
+    // carries, so a caller that signs for an earlier height passes the height whose identity signs
+    CIdentity sigIdentity = CIdentity::LookupIdentity(signWithID, identityHeight ? identityHeight : height);
     if (!sigIdentity.IsValid())
     {
         LogPrint("notarization", "%s: failed lookup of identity for rejection: %s\n", __func__, EncodeDestination(signWithID).c_str());
@@ -5370,8 +5370,9 @@ bool CPBaaSNotarization::CreateAcceptedNotarization(const CCurrencyDefinition &e
         // confirmation depth. the number of confirms required depends on whether or not this is signed.
         bool isSignNotarized = confirmationState == CNotaryEvidence::EStates::STATE_CONFIRMED;
         int confirmsRequired = (isSignNotarized ? CPBaaSNotarization::MIN_EARNED_FOR_SIGNED : CPBaaSNotarization::MIN_EARNED_FOR_AUTO) - 1;
-        int blocksRequired = isSignNotarized ? pNotaryCurrency->GetMinBlocksToSignNotarize() : pNotaryCurrency->GetMinBlocksToAutoNotarize();
-        int blockSpacing = pNotaryCurrency->GetMinBlocksToSignNotarize();
+
+        int blocksRequired = isSignNotarized ? ConnectedChains.ThisChain().GetMinBlocksToSignNotarize() : ConnectedChains.ThisChain().GetMinBlocksToAutoNotarize();
+        int blockSpacing = ConnectedChains.ThisChain().GetMinBlocksToSignNotarize();
 
         // we want to accept only enough notarizations to get us to a confirmed state
         // if we are signed for confirmation, allow the normal block notarization modulo as a frequency
@@ -8692,6 +8693,28 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
             return state.Error("invalid-correlated-notarization-outputs");
         }
 
+        // the spend rule lets a transaction hold one finalization that answers for a spent finalization, and a rejection
+        // answers for every entry built on the one it rejects. so a transaction carries one rejection at most, and the
+        // next one is built on a later pass
+        auto hasRejection = [&txBuilder]()
+        {
+            for (auto &oneOut : txBuilder.mtx.vout)
+            {
+                COptCCParams outP;
+                CObjectFinalization outOF;
+                if (oneOut.scriptPubKey.IsPayToCryptoCondition(outP) &&
+                    outP.IsValid() &&
+                    outP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                    outP.vData.size() &&
+                    (outOF = CObjectFinalization(outP.vData[0])).IsValid() &&
+                    outOF.IsRejected())
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         for (auto oneD : disagreements)
         {
             // an entry is listed in the notarization data while any mined pending finalization of it is unspent in
@@ -8707,7 +8730,11 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
             // that is still open has nothing under this key, and then no transaction is read
             auto notarizationBlockIt = mapBlockIndex.find(txes[oneD].second);
             uint32_t notarizationHeight = notarizationBlockIt == mapBlockIndex.end() ? 1 : notarizationBlockIt->second->GetHeight();
+
             bool rejectedInChain = false;
+            bool onlyRejections = true;
+            uint32_t lastRejectionHeight = 0;
+            std::vector<CInputDescriptor> finalizedOutputs;
             std::vector<CAddressIndexDbEntry> finalizedIndex;
             if (GetAddressIndex(CCrossChainRPCData::GetConditionID(CObjectFinalization::ObjectFinalizationFinalizedKey(), cnd.vtx[oneD].first.hash, cnd.vtx[oneD].first.n),
                                 CScript::P2IDX,
@@ -8721,11 +8748,84 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                                                                 notarizationHeight,
                                                                                 height))
                 {
+                    const COutPoint &finalizedOut = std::get<1>(oneFinalization);
                     if (std::get<3>(oneFinalization).IsRejected())
                     {
                         rejectedInChain = true;
+                        lastRejectionHeight = std::max(lastRejectionHeight, std::get<0>(oneFinalization));
+                    }
+                    else
+                    {
+                        onlyRejections = false;
+                    }
+                    if (finalizedOut.n < std::get<2>(oneFinalization).vout.size())
+                    {
+                        finalizedOutputs.push_back(CInputDescriptor(std::get<2>(oneFinalization).vout[finalizedOut.n].scriptPubKey,
+                                                                    std::get<2>(oneFinalization).vout[finalizedOut.n].nValue,
+                                                                    CTxIn(finalizedOut)));
+                    }
+                }
+            }
+
+            // an entry rejected in a block stays in the notarization data while any pending finalization of it is unspent,
+            // and for a gateway, producers keep building on it. one more rejected finalization closes it: it spends the
+            // pending finalizations that are left and, as the precheck requires of a second finalization of the same kind,
+            // every finalization the entry already has. it carries no evidence, so it is not fee exempt and the miner
+            // funds it. the precheck allows this once for an entry, so it waits until every signature made before the
+            // first rejection has had time to be mined
+            if (rejectedInChain &&
+                onlyRejections &&
+                !hasRejection() &&
+                finalizedOutputs.size() &&
+                height >= lastRejectionHeight + CPBaaSNotarization::MinBlocksToSignedNotarization(ConnectedChains.ThisChain().blockNotarizationModulo))
+            {
+                bool finalizedUnspent = true;
+                for (auto &oneFinalized : finalizedOutputs)
+                {
+                    const CCoins *finalizedCoins = pcoinsTip->AccessCoins(oneFinalized.txIn.prevout.hash);
+                    if (inputSet.count(oneFinalized.txIn.prevout) ||
+                        !(finalizedCoins && finalizedCoins->IsAvailable(oneFinalized.txIn.prevout.n)))
+                    {
+                        finalizedUnspent = false;
                         break;
                     }
+                }
+
+                std::vector<CInputDescriptor> pendingLeft;
+                for (auto &oneInput : spendsToClose[oneD])
+                {
+                    COptCCParams checkP;
+                    if (!inputSet.count(oneInput.txIn.prevout) &&
+                        !IsScriptTooLargeToSpend(oneInput.scriptPubKey) &&
+                        oneInput.scriptPubKey.IsPayToCryptoCondition(checkP) &&
+                        checkP.IsValid() &&
+                        checkP.evalCode == EVAL_FINALIZE_NOTARIZATION)
+                    {
+                        pendingLeft.push_back(oneInput);
+                    }
+                }
+
+                if (finalizedUnspent && pendingLeft.size())
+                {
+                    CObjectFinalization closeOf(CObjectFinalization::FINALIZE_NOTARIZATION, SystemID,
+                                                cnd.vtx[oneD].first.hash, cnd.vtx[oneD].first.n, height);
+                    closeOf.SetRejected();
+
+                    for (auto &oneInput : finalizedOutputs)
+                    {
+                        inputSet.insert(oneInput.txIn.prevout);
+                        txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                    }
+                    for (auto &oneInput : pendingLeft)
+                    {
+                        inputSet.insert(oneInput.txIn.prevout);
+                        txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                    }
+
+                    CCcontract_info closeCC;
+                    CCinit(&closeCC, EVAL_FINALIZE_NOTARIZATION);
+                    std::vector<CTxDestination> closeDests({CPubKey(ParseHex(closeCC.CChexstr))});
+                    txBuilder.AddTransparentOutput(MakeMofNCCScript(CConditionObj<CObjectFinalization>(EVAL_FINALIZE_NOTARIZATION, closeDests, 1, &closeOf)), 0);
                 }
             }
 
@@ -8773,7 +8873,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
             {
                 // a second rejection of an entry already rejected in a block is refused. the pending finalization left
                 // on it is spent by the confirmation that invalidates its fork
-                if (rejectedInChain)
+                if (rejectedInChain || hasRejection())
                 {
                     continue;
                 }
@@ -8896,6 +8996,93 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
 
                     int newSigCount = 0;
 
+                    // every rejection of an entry is signed at the height of the entry's own block, the lowest height a
+                    // signature for it may carry. a quorum counts the signatures of one height, so signed this way they
+                    // add up whenever each notary first disagrees
+                    uint32_t rejectHeight = notarizationBlockIt == mapBlockIndex.end() ? signingHeight : notarizationHeight;
+                    std::map<CIdentityID, CIdentitySignature> rejectsAtRejectHeight;
+                    signatureEvidence.CheckSignatureConfirmation(objHash, hashType, notarySet, minimumNotariesConfirm, rejectHeight,
+                                                                 nullptr, &rejectsAtRejectHeight, nullptr);
+
+                    // signatureEvidence holds the signatures of every pending finalization of this entry, read once
+                    // above. which pending finalization holds a signature matters only when one of our identities has
+                    // signed there and has no rejection at rejectHeight, so only then are they read again, one by one
+                    bool ownSignatureElsewhere = false;
+                    for (auto &oneSigBlock : signatureEvidence.GetNotarySignatures())
+                    {
+                        for (auto &oneSig : oneSigBlock.signatures)
+                        {
+                            if (myIDSet.count(oneSig.first) && !rejectsAtRejectHeight.count(oneSig.first))
+                            {
+                                ownSignatureElsewhere = true;
+                            }
+                        }
+                    }
+
+                    // a rejection of ours at another height cannot join that count. a second signature of a notary is
+                    // admitted only in a transaction that spends the pending finalization holding its first, so the ones
+                    // that hold nothing but such rejections of our own identities are replaced below. an identity whose
+                    // earlier signature stands anywhere else is left as it is
+                    // nothing is replaced in a transaction that already carries a rejection (edit 0)
+                    bool rejectionInTx = hasRejection();
+                    std::vector<CInputDescriptor> staleOwnPendings;
+                    std::set<CIdentityID> heldElsewhere;
+                    for (int pendIdx = 0; ownSignatureElsewhere && pendIdx < spendsToClose[oneD].size(); pendIdx++)
+                    {
+                        auto &oneInput = spendsToClose[oneD][pendIdx];
+                        COptCCParams pendP;
+                        CObjectFinalization pendOF;
+                        CTransaction pendTx;
+                        uint256 pendBlockHash;
+                        if (!(oneInput.scriptPubKey.IsPayToCryptoCondition(pendP) &&
+                              pendP.IsValid() &&
+                              pendP.evalCode == EVAL_FINALIZE_NOTARIZATION &&
+                              pendP.vData.size() &&
+                              (pendOF = CObjectFinalization(pendP.vData[0])).IsValid() &&
+                              pendOF.IsPending() &&
+                              myGetTransaction(oneInput.txIn.prevout.hash, pendTx, pendBlockHash)))
+                        {
+                            continue;
+                        }
+                        CValidationState pendState;
+                        std::set<CIdentityID> pendSigners;
+                        bool replaceable = !rejectionInTx && !IsScriptTooLargeToSpend(oneInput.scriptPubKey) && !inputSet.count(oneInput.txIn.prevout);
+                        for (auto &oneEvidence : pendOF.GetFinalizationEvidence(pendTx, oneInput.txIn.prevout.n, pendState))
+                        {
+                            for (auto &oneSigBlock : oneEvidence.second.GetNotarySignatures())
+                            {
+                                for (auto &oneSig : oneSigBlock.signatures)
+                                {
+                                    pendSigners.insert(oneSig.first);
+                                    if (!myIDSet.count(oneSig.first) ||
+                                        !oneSigBlock.IsRejected() ||
+                                        oneSig.second.blockHeight == rejectHeight)
+                                    {
+                                        replaceable = false;
+                                    }
+                                }
+                            }
+                        }
+                        if (!pendSigners.size())
+                        {
+                            continue;
+                        }
+                        if (replaceable)
+                        {
+                            staleOwnPendings.push_back(oneInput);
+                        }
+                        else
+                        {
+                            for (auto &oneSigner : pendSigners)
+                            {
+                                if (myIDSet.count(oneSigner))
+                                {
+                                    heldElsewhere.insert(oneSigner);
+                                }
+                            }
+                        }
+                    }
+
                     for (auto oneOfMine : mine)
                     {
                         CIdentityID oneID = oneOfMine.first.idID;
@@ -8907,38 +9094,17 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                 ConnectedChains.SetRevokeID(oneID);
                             }
 
-                            bool alreadyRejected = false;
-                            std::set<uint32_t> myRejectHeights;
-                            for (auto &oneSigBlock : signatureEvidence.GetNotarySignatures())
+                            if (rejectsAtRejectHeight.count(oneID) || heldElsewhere.count(oneID) || rejectedInChain)
                             {
-                                auto sigIt = oneSigBlock.signatures.find(oneID);
-                                if (oneSigBlock.IsRejected() && sigIt != oneSigBlock.signatures.end())
-                                {
-                                    myRejectHeights.insert(sigIt->second.blockHeight);
-                                }
-                            }
-                            for (auto oneHeight : myRejectHeights)
-                            {
-                                std::map<CIdentityID, CIdentitySignature> rejectsAtHeight;
-                                signatureEvidence.CheckSignatureConfirmation(objHash, hashType, notarySet, minimumNotariesConfirm,
-                                                                             oneHeight, nullptr, &rejectsAtHeight, nullptr);
-                                if (rejectsAtHeight.count(oneID))
-                                {
-                                    alreadyRejected = true;
-                                    break;
-                                }
-                            }
-
-                            if (alreadyRejected || rejectedInChain)
-                            {
-                                // if we already rejected it, or it is already rejected in a block, nothing to sign
+                                // already rejected by us at the height that counts, held where we cannot replace it, or
+                                // already rejected in a block: nothing to sign
                                 continue;
                             }
                             printf("Rejecting notarization (%s:%u) for %s\n", mergedEvidence.output.hash.GetHex().c_str(), mergedEvidence.output.n, EncodeDestination(oneID).c_str());
                             LogPrint("notarization", "Rejecting notarization (%s:%u) for %s\n", mergedEvidence.output.hash.GetHex().c_str(), mergedEvidence.output.n, EncodeDestination(oneID).c_str());
 
                             CNotaryEvidence newSigEvidence;
-                            signResult = mergedEvidence.SignRejected(notarySet, minimumNotariesConfirm, *pWallet, txes[oneD].first, oneID, signingHeight, hashType, &newSigEvidence);
+                            signResult = mergedEvidence.SignRejected(notarySet, minimumNotariesConfirm, *pWallet, txes[oneD].first, oneID, rejectHeight, hashType, &newSigEvidence, signingHeight);
 
                             if (signResult == CIdentitySignature::SIGNATURE_PARTIAL || signResult == CIdentitySignature::SIGNATURE_COMPLETE)
                             {
@@ -8972,7 +9138,7 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                                 if (signResult == CIdentitySignature::SIGNATURE_COMPLETE)
                                 {
                                     newSigCount++;
-                                    if ((notarySetRejects.size() + newSigCount) >= minimumNotariesConfirm)
+                                    if ((rejectsAtRejectHeight.size() + newSigCount) >= minimumNotariesConfirm)
                                     {
                                         for (auto &oneSig : mergedEvidence.GetNotarySignatures())
                                         {
@@ -9003,6 +9169,16 @@ bool CPBaaSNotarization::ConfirmOrRejectNotarizations(CWallet *pWallet,
                     // if we've added any rejections, make an output
                     if (mergedEvidence.evidence.chainObjects.size())
                     {
+                        // replace the pending finalizations that hold only our rejections at another height
+                        for (auto &oneInput : staleOwnPendings)
+                        {
+                            if (!inputSet.count(oneInput.txIn.prevout))
+                            {
+                                inputSet.insert(oneInput.txIn.prevout);
+                                txBuilder.AddTransparentInput(oneInput.txIn.prevout, oneInput.scriptPubKey, oneInput.nValue);
+                            }
+                        }
+
                         std::vector<CTxOut> evidenceOutputs;
                         CCcontract_info CC;
                         CCcontract_info *cp;
@@ -10508,8 +10684,17 @@ std::vector<uint256> CPBaaSNotarization::SubmitFinalizedNotarizations(const CRPC
                           cnd.vtx[cnd.lastConfirmed].second.proofRoots.count(ASSETCHAINS_CHAINID) &&
                           checkNotarization1.proofRoots[ASSETCHAINS_CHAINID].rootHeight < cnd.vtx[cnd.lastConfirmed].second.proofRoots[ASSETCHAINS_CHAINID].rootHeight))
                     {
-                        LogPrintf("Invalid notarization index entry for txid: %s\n", crossConfirmedIndexEntry.first.txhash.GetHex().c_str());
-                        printf("Invalid notarization index entry for txid: %s\n", crossConfirmedIndexEntry.first.txhash.GetHex().c_str());
+                        static uint256 notarizationTxID;
+                        if (LogAcceptCategory("notarization"))
+                        {
+                            LogPrintf("Invalid notarization index entry for txid: %s\n", crossConfirmedIndexEntry.first.txhash.GetHex().c_str());
+                            printf("Invalid notarization index entry for txid: %s\n", crossConfirmedIndexEntry.first.txhash.GetHex().c_str());
+                        }
+                        else if (notarizationTxID != crossConfirmedIndexEntry.first.txhash)
+                        {
+                            notarizationTxID = crossConfirmedIndexEntry.first.txhash;
+                            LogPrintf("Invalid notarization index entry for txid: %s\n", notarizationTxID.GetHex().c_str());
+                        }
                         return retVal;
                     }
                     crossConfirmedNotarization = checkNotarization1;

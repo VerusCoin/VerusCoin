@@ -1617,7 +1617,9 @@ bool IsvalidTxIn(const CTxIn &txin, CValidationState &state)
     {
         offset += checkSize;
         int offsetLimit = sizeof(txin.prevout) + txin.scriptSig.size();
-        if ((offset + sizeof(CCrossChainExport)) < offsetLimit)
+
+        static const size_t EXPORT_ROOM = 384;
+        if ((offset + EXPORT_ROOM) < offsetLimit)
         {
             std::vector<unsigned char> vinFlat(::AsVector(txin));
 

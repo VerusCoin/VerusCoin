@@ -6893,7 +6893,7 @@ bool PrecheckReserveTransfer(const CTransaction &tx, int32_t outNum, CValidation
             return true;
         }
     }
-    return state.Error("Invalid reserve transfer " + rt.ToUniValue().write(1,2));
+    return state.Error(rt.IsValid() ? "Invalid reserve transfer " + rt.ToUniValue().write(1,2) : std::string("Invalid reserve transfer"));
 }
 
 CCurrencyValueMap CCrossChainExport::CalculateExportFee(const CCurrencyValueMap &fees, int numIn)

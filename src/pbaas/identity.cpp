@@ -2588,7 +2588,6 @@ bool VerifyIdentityOutput(const CTransaction &tx, int32_t outNum, const CIdentit
                         CCcontract_info CC;
                         CCcontract_info *cp;
 
-                        // make a currency definition
                         cp = CCinit(&CC, EVAL_IDENTITY_RECOVER);
                         CTxDestination recoverDest(CPubKey(ParseHex(CC.CChexstr)).GetID());
 
@@ -3314,16 +3313,17 @@ bool ValidateIdentityRevoke(struct CCcontract_info *cp, Eval* eval, const CTrans
             if (spendingTx.vout.size() > (idIndex + 1) && spendingTx.vin.size() > (nIn + 1))
             {
                 CAmount controlCurrencyVal = spendingTx.vout[idIndex + 1].ReserveOutValue().valueMap[identityID];
-                CTransaction tokenOutTx;
-                uint256 hashBlock;
-                COptCCParams tokenP;
+                CTxOut tokenTxOut;
+                int parentLoads = 0;
+                int maxParentLoads = 1;
+
                 // even though right now, the supply of a control currency can be only 1 satoshi, in the future, it would be possible
                 // to have a governance token with > 1 satoshi and to control an ID with a majority of the supply in this same way
                 if (controlCurrencyVal > 0 &&
-                    myGetTransaction(spendingTx.vin[nIn + 1].prevout.hash, tokenOutTx, hashBlock) &&
-                    tokenOutTx.vout.size() > spendingTx.vin[nIn + 1].prevout.n &&
-                    tokenOutTx.vout[spendingTx.vin[nIn + 1].prevout.n].ReserveOutValue().valueMap[identityID] == controlCurrencyVal &&
-                    tokenOutTx.vout[spendingTx.vin[nIn + 1].prevout.n].scriptPubKey == spendingTx.vout[idIndex + 1].scriptPubKey)
+                    GetSpentOutput(spendingTx.vin[nIn + 1].prevout, tokenTxOut, parentLoads, maxParentLoads) &&
+                    tokenTxOut.scriptPubKey.IsSpendableOutputType() &&
+                    tokenTxOut.ReserveOutValue().valueMap[identityID] == controlCurrencyVal &&
+                    tokenTxOut.scriptPubKey == spendingTx.vout[idIndex + 1].scriptPubKey)
                 {
                     fulfilled = true;
                 }
@@ -3466,14 +3466,15 @@ bool ValidateIdentityRecover(struct CCcontract_info *cp, Eval* eval, const CTran
         if (spendingTx.vout.size() > (idIndex + 1) && spendingTx.vin.size() > (nIn + 1))
         {
             CAmount controlCurrencyVal = spendingTx.vout[idIndex + 1].ReserveOutValue().valueMap[identityID];
-            CTransaction tokenOutTx;
-            uint256 hashBlock;
-            COptCCParams tokenP;
+            CTxOut tokenTxOut;
+            int parentLoads = 0;
+            int maxParentLoads = 1;
+
             if (controlCurrencyVal > 0 &&
-                myGetTransaction(spendingTx.vin[nIn + 1].prevout.hash, tokenOutTx, hashBlock) &&
-                tokenOutTx.vout.size() > spendingTx.vin[nIn + 1].prevout.n &&
-                tokenOutTx.vout[spendingTx.vin[nIn + 1].prevout.n].ReserveOutValue().valueMap[identityID] == controlCurrencyVal &&
-                tokenOutTx.vout[spendingTx.vin[nIn + 1].prevout.n].scriptPubKey == spendingTx.vout[idIndex + 1].scriptPubKey)
+                GetSpentOutput(spendingTx.vin[nIn + 1].prevout, tokenTxOut, parentLoads, maxParentLoads) &&
+                tokenTxOut.scriptPubKey.IsSpendableOutputType() &&
+                tokenTxOut.ReserveOutValue().valueMap[identityID] == controlCurrencyVal &&
+                tokenTxOut.scriptPubKey == spendingTx.vout[idIndex + 1].scriptPubKey)
             {
                 fulfilledWithToken = true;
                 fulfilled = true;

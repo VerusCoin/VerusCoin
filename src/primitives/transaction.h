@@ -434,7 +434,7 @@ class CTxOut
 public:
     CAmount nValue;
     CScript scriptPubKey;
-    uint64_t interest;
+    uint64_t interest = 0;
     CTxOut()
     {
         SetNull();

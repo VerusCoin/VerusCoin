@@ -1881,7 +1881,8 @@ UniValue invalidateblock(const UniValue& params, bool fHelp)
 
         CBlockIndex* pblockindex = mapBlockIndex[hash];
         int32_t savedRewind = KOMODO_REWIND;
-        if (chainActive.Height() > pblockindex->GetHeight() &&
+        if (chainActive.Contains(pblockindex) &&
+            chainActive.Height() > pblockindex->GetHeight() &&
             (chainActive.Height() - pblockindex->GetHeight()) > MAX_REORG_LENGTH)
         {
             KOMODO_REWIND = pblockindex->GetHeight() - 1;

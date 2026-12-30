@@ -1,6 +1,6 @@
 package=zlib
 $(package)_version=1.4
-$(package)_download_path=https://www.zlib.net/
+$(package)_download_path=https://github.com/madler/zlib/releases/download/v$($(package)_version)
 $(package)_file_name=$(package)-$($(package)_version).tar.xz
 $(package)_sha256_hash=4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
 
